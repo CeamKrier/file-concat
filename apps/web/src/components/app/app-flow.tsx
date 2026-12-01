@@ -871,7 +871,7 @@ export function AppFlow({ renderLanding }: AppFlowProps = {}) {
     recognition.offerPaths,
     recognition.deferredScope,
     ingestion.stoppedReading,
-    (paths) => void ingestion.readSelected(paths, readLocale ?? passLanguage.locale),
+    (paths) => void ingestion.readSelected(paths, readLocale ?? passLanguage.locale, "continue"),
   );
   /**
    * What to call the reading on the summary card. A scoped re-read can leave

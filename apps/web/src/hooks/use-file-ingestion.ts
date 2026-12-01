@@ -189,6 +189,8 @@ export type ScannedDocument = {
    * lost. Absent for a scan, where the whole document is the work.
    */
   pages?: number[];
+  /** Original extraction notes, before any recognition pass narrows their pages. */
+  extractionNotes?: readonly ExtractionNote[];
   /**
    * What extraction did recover, for a document that is already in the bundle
    * with part of itself. The rescue puts its pages back into *this*, so the
@@ -372,7 +374,7 @@ export interface FileIngestion {
    * the subset — the way out when one document in the drop is in a different
    * language from the rest.
    */
-  readSelected: (paths: readonly string[], locale: string) => Promise<number>;
+  readSelected: (paths: readonly string[], locale: string, mode?: "continue" | "reread") => Promise<number>;
   /** Abandon the rest of a recognition pass. Whatever was read stays read. */
   stopReading: () => void;
   /** Put every image's low-confidence reading into the bundle, marked as recognised. */
@@ -561,21 +563,30 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
         unread: ScannedDocument | undefined,
         validation: ValidationRecord | undefined,
         unreadPages: readonly number[] = [],
+        extractionNotes?: readonly ExtractionNote[],
       ) => {
         // Keep only took the pass away: this document is no longer in the set.
         if (abortRef.current !== controller) return;
+        setPendingReads((prev) => prev.filter((p) => p !== path));
+        // No new text for a document already in the bundle: keep its text,
+        // language and remaining page offer from the preceding read.
+        if (!entry && !unread) return;
         setEntries((prev) => {
-          if (unread) return prev.filter((e) => e.path !== path);
-          if (!entry) return prev;
+          if (!entry) return prev.filter((e) => e.path !== path);
           return prev.some((e) => e.path === path)
             ? prev.map((e) => (e.path === path ? entry : e))
             : [...prev, entry];
         });
         if (validation) {
           setValidations((prev) => {
-            const notes = afterRecognition(prev[path]?.notes, unreadPages);
-            const kept = { ...validation, ...(prev[path]?.explicit ? { explicit: true as const } : {}) };
-            return { ...prev, [path]: validation.included && notes.length ? { ...kept, notes } : kept };
+            const notes = validation.included
+              ? afterRecognition(extractionNotes ?? prev[path]?.notes, unreadPages)
+              : (prev[path]?.notes ?? []);
+            const kept = {
+              ...validation,
+              ...(prev[path]?.explicit ? { explicit: true as const } : {}),
+            };
+            return { ...prev, [path]: notes.length ? { ...kept, notes } : kept };
           });
         }
         // Which language each document ended up read in, so a scoped pass never
@@ -590,8 +601,10 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
         // documents it was never given keep the standing they already had. A
         // stop leaves the tail untouched rather than failed, so stopping a
         // re-read can never throw away an earlier pass's good text.
-        setUnreadDocuments((prev) => [...prev.filter((d) => d.path !== path), ...(unread ? [unread] : [])]);
-        setPendingReads((prev) => prev.filter((p) => p !== path));
+        setUnreadDocuments((prev) => [
+          ...prev.filter((d) => d.path !== path),
+          ...(unread ? [unread] : []),
+        ]);
       };
 
       try {
@@ -678,27 +691,37 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
                 if (read.size > 0) {
                   text = document.text
                     ? replacePages(document.text, read)
-                    : [...read.values()].join("\n\n");
+                    : markedPages(document.pages, read);
                 }
               } else {
                 ({ text } = await readWithOcr(bytes, language.code, controller.signal));
               }
             }
             if (text) {
-              addToTally(recovered, document.format, document.file.size);
+              // A useful partial read is not a fully recovered document.
+              const remaining =
+                pagesLeft.length > 0 ? { ...document, pages: pagesLeft, text } : undefined;
+              if (!remaining) addToTally(recovered, document.format, document.file.size);
               const entry: ContentEntry = { path: document.path, content: text, recognised: true };
               readEntries.push(entry);
-              merge(document.path, entry, undefined, {
-                included: true,
-                classification: "text",
-                size: document.file.size,
-                type: document.file.type || "application/octet-stream",
-                // A document's text was extracted and then patched by
-                // recognition; an image's was never extracted at all, and
-                // saying so would put a PNG under "text extracted from 1
-                // document". The bundle's recognition line covers both.
-                ...(isOfferOnly(document.format) ? {} : { extracted: true }),
-              }, pagesLeft);
+              merge(
+                document.path,
+                entry,
+                remaining,
+                {
+                  included: true,
+                  classification: "text",
+                  size: document.file.size,
+                  type: document.file.type || "application/octet-stream",
+                  // A document's text was extracted and then patched by
+                  // recognition; an image's was never extracted at all, and
+                  // saying so would put a PNG under "text extracted from 1
+                  // document". The bundle's recognition line covers both.
+                  ...(isOfferOnly(document.format) ? {} : { extracted: true }),
+                },
+                pagesLeft,
+                document.extractionNotes,
+              );
             } else if (!document.text) {
               // Recognition found nothing: an encrypted PDF, a page with no
               // writing on it, or a language this pass read it in cannot see.
@@ -717,7 +740,7 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
                 type: document.file.type || "application/octet-stream",
                 recognitionTried: true,
                 ...(guess ? { guess } : {}),
-              }, pagesLeft);
+              });
             } else {
               // A document that came here with text of its own and gained
               // nothing is left exactly as it was. It is already in the bundle
@@ -1091,10 +1114,15 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
             // into a text PDF. Recognition can read them by drawing them, and the
             // notes say which ones — so this is a second reason to keep the file
             // handle, beside a document that came back with nothing at all.
-            const lostPages = (notes ?? [])
-              .filter((note) => note.kind === "text-undecodable" || note.kind === "pages-scanned")
-              .flatMap((note) => note.pages ?? [])
-              .sort((a, b) => a - b);
+            const lostPages = [
+              ...new Set(
+                (notes ?? [])
+                  .filter(
+                    (note) => note.kind === "text-undecodable" || note.kind === "pages-scanned",
+                  )
+                  .flatMap((note) => note.pages ?? []),
+              ),
+            ].sort((a, b) => a - b);
             if (text) {
               nextEntries.push({ path, content: text });
               // Which reader of the format's chain produced it, so a fallback's
@@ -1108,6 +1136,7 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
                   format: route.format,
                   file: entry.file,
                   pages: lostPages,
+                  extractionNotes: notes,
                   text,
                 });
               }
@@ -1136,7 +1165,7 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
                   path,
                   format: route.format,
                   file: entry.file,
-                  ...(lostPages.length > 0 ? { pages: lostPages } : {}),
+                  ...(lostPages.length > 0 ? { pages: lostPages, extractionNotes: notes } : {}),
                 });
               }
               nextValidations[path] = {
@@ -1145,6 +1174,7 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
                 classification: "binary",
                 size,
                 type,
+                ...(lostPages.length > 0 ? { notes } : {}),
               };
             }
           } catch (error) {
@@ -1374,7 +1404,7 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
       // found later (ADR-0016). Classes only: which kinds of content we failed
       // to read, never which extension.
       const gaps: string[] = [];
-      if (unreadable.size > 0) gaps.push("unreadable");
+      if (unreadable.size > 0) gaps.push("unreadable");
       if (readFailed.size > 0) gaps.push("read_failed");
       if (extractFailed.size > 0) gaps.push("extract_failed");
       if (archiveUnsupported.size > 0) gaps.push("archive_unsupported");
@@ -1635,7 +1665,7 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
    * control, instead of N controls and N pieces of state to keep straight.
    */
   const readSelected = useCallback(
-    (paths: readonly string[], locale: string) => {
+    (paths: readonly string[], locale: string, mode: "continue" | "reread" = "reread") => {
       const language = ocrLanguageFor([locale]);
       // Against `ocr_lang`, this counts how often the *browser's* settings were
       // the wrong guess, so it is measured against that guess and not against
@@ -1643,12 +1673,15 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
       // language we chose for you is not an override of it.
       if (language.code !== browserOcrLanguage().code) track("ocr_lang_changed", language.code);
       const chosen = new Set(paths);
+      // An offer finishes the pages still missing; the dialog can explicitly
+      // re-read the original selection in another language.
+      const documents = mode === "continue" ? unreadDocuments : scannedDocuments;
       return readDocuments(
-        scannedDocuments.filter((d) => chosen.has(d.path)),
+        documents.filter((d) => chosen.has(d.path)),
         language,
       );
     },
-    [readDocuments, scannedDocuments],
+    [readDocuments, scannedDocuments, unreadDocuments],
   );
 
   /**

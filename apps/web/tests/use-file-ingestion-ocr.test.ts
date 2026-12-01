@@ -206,6 +206,56 @@ describe("recognition over a drop", () => {
 });
 
 describe("a document read in part", () => {
+  it("keeps unread scan pages available until recognition can finish the PDF", async () => {
+    EXTRACTS.set("scan.pdf", {
+      text: "",
+      notes: [{ kind: "pages-scanned", count: 2, pages: [1, 2] }],
+    });
+    PAGE_READS.set("scan.pdf", new Map([[1, "first page"]]));
+    const { result } = renderHook(() => useFileIngestion(DEFAULT_CONFIG));
+    await act(async () => {
+      await result.current.ingestBatch([scan("scan.pdf")]);
+    });
+
+    expect(result.current.entries[0]?.content).toBe("# Page 1\nfirst page\n\n# Page 2");
+    expect(result.current.validations["scan.pdf"].notes).toEqual([
+      { kind: "pages-scanned", pages: [2] },
+    ]);
+    expect(result.current.unreadDocuments[0]?.pages).toEqual([2]);
+    expect(TALLIES.get("ocr_recovered")).toBeUndefined();
+
+    await act(async () => {
+      await result.current.readUnreadDocuments();
+    });
+    expect(result.current.unreadDocuments[0]?.pages).toEqual([2]);
+
+    PAGE_READS.set(
+      "scan.pdf",
+      new Map([
+        [1, "do not replace"],
+        [2, "second page"],
+      ]),
+    );
+    await act(async () => {
+      await result.current.readSelected(["scan.pdf"], "en-US", "continue");
+    });
+    expect(result.current.entries[0]?.content).toContain("first page");
+    expect(result.current.entries[0]?.content).toContain("# Page 2\nsecond page");
+    expect(result.current.entries[0]?.content).not.toContain("do not replace");
+    expect(result.current.validations["scan.pdf"].notes).toBeUndefined();
+    expect(result.current.unreadDocuments).toHaveLength(0);
+    expect(TALLIES.get("ocr_recovered")?.get("pdf")?.n).toBe(1);
+
+    PAGE_READS.set("scan.pdf", new Map([[2, "second page, reread"]]));
+    await act(async () => {
+      await result.current.readSelected(["scan.pdf"], "de-DE");
+    });
+    expect(result.current.unreadDocuments[0]?.pages).toEqual([1]);
+    expect(result.current.validations["scan.pdf"].notes).toEqual([
+      { kind: "pages-scanned", pages: [1] },
+    ]);
+  });
+
   it("keeps naming the scanned pages recognition could not read, and what it cannot touch", async () => {
     EXTRACTS.set("p.pdf", {
       text: "# Page 1\nhello\n\n# Page 2\n\n# Page 3",
