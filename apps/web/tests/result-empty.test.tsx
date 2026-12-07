@@ -10,6 +10,28 @@ import { normalizeValue } from "~/lib/metrics";
  * used to live only on the result screen. Recognition was unreachable in the
  * one case it exists for. Both halves of the route are pinned here.
  */
+it("offers a scan pass and choice of files when there is no text to bundle", async () => {
+  const onRead = vi.fn(async () => 1);
+  const onOfferRead = vi.fn();
+  render(
+    <ResultEmpty
+      droppedFiles={["scan.pdf", "photo.png"]}
+      kind="scanned"
+      canReadScans
+      onRead={onRead}
+      onOfferRead={onOfferRead}
+      onStartOver={vi.fn()}
+    />,
+  );
+  screen.getByRole("button", { name: "Choose files or language" }).click();
+  expect(onOfferRead).toHaveBeenCalledOnce();
+  expect(onRead).not.toHaveBeenCalled();
+  await act(async () => {
+    screen.getByRole("button", { name: "Read scanned pages" }).click();
+  });
+  expect(onRead).toHaveBeenCalledOnce();
+});
+
 describe("the scanned rescue", () => {
   it("outranks every other reading of the drop", () => {
     expect(emptyKindFor(["scan.pdf"], 1)).toBe("scanned");
@@ -225,7 +247,7 @@ describe("the filtered rescue", () => {
       />,
     );
 
-    // Nobody is asked to start it: the pass began with the drop.
+    // A running pass shows progress and can be stopped.
     expect(screen.queryByRole("button", { name: /read the rest/i })).toBeNull();
     expect(screen.getByText(/reading 1 of 2/i)).toBeTruthy();
 
@@ -255,6 +277,21 @@ describe("the filtered rescue", () => {
     await act(async () => screen.getByRole("button", { name: /read the rest/i }).click());
     expect(onRead).toHaveBeenCalledOnce();
     expect(screen.getByRole("button", { name: /start over/i })).toBeTruthy();
+  });
+
+  it("shows why the reader could not start and keeps the retry available", () => {
+    render(
+      <ResultEmpty
+        droppedFiles={["scan.pdf"]}
+        kind="scanned"
+        onStartOver={() => {}}
+        canReadScans
+        readOutcome="Couldn't get the reader. Check your connection, then read again."
+        onRead={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("status").textContent).toMatch(/check your connection/i);
+    expect(screen.getByRole("button", { name: "Read scanned pages" })).toBeTruthy();
   });
 
   it("says so plainly when recognition found nothing either", () => {

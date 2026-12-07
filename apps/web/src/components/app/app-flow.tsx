@@ -506,30 +506,25 @@ export function AppFlow({ renderLanding }: AppFlowProps = {}) {
       .filter(([path, v]) => v.extracted && included.has(path))
       .map(([path]) => path.split("/").pop() ?? path);
   }, [ingestion.validations, settledStatuses]);
-  // Included documents that lost whole pages. The reader says so (ADR-0008) and
-  // until now nobody read it, so a PDF missing three pages reached the bundle
-  // looking exactly like one missing none.
-  //
-  // Hidden text the reader left out on purpose (Q18 O1) is listed the same
-  // way: what is in the bundle is real, and something the file holds is not.
-  //
-  // Only these two kinds, out of the rest. `ocr-failed` is what the scanned documents
-  // card is already about, and `parser-unavailable` / `cdn-fallback` describe a
-  // file that produced no text at all, which is not in the bundle to caveat.
-  // `attachments-skipped` is the one deliberately left out: it is honest, but a
-  // notebook emits it for every markdown cell holding an image, and notebooks
-  // are the second most extracted format here — so the card would fire mostly
-  // on drops where nothing is wrong, and a caveat that is usually noise is one
-  // nobody reads on the day it matters. Every kind still reaches `extract_note`,
-  // so nothing is lost, it just goes to the counters instead of the screen.
+  // List extraction gaps for documents that still contributed text.
   const partialDocuments = useMemo(() => {
     const included = new Set(settledStatuses.filter((s) => s.included).map((s) => s.path));
-    return Object.entries(ingestion.validations)
-      .filter(([path, v]) => included.has(path) && v.notes?.some((n) => n.kind === "pages-skipped" || n.kind === "hidden-left-out"))
-      .map(([path, v]) => ({
-        name: path.split("/").pop() ?? path,
-        why: v.notes?.some((n) => n.kind === "pages-skipped") ? "pages missing" : "hidden text left out",
-      }));
+    return Object.entries(ingestion.validations).flatMap(([path, v]) => {
+      if (!included.has(path)) return [];
+      const notes = v.notes ?? [];
+      const scanned = notes.filter((note) => note.kind === "pages-scanned" || note.kind === "text-undecodable");
+      const pages = [...new Set(scanned.flatMap((note) => note.pages ?? []))].sort((a, b) => a - b);
+      const why = [
+        scanned.length > 0 && (
+          pages.length > 0
+            ? `Unread text on ${pages.length === 1 ? "page" : "pages"} ${pages.slice(0, 10).join(", ")}${pages.length > 10 ? ", …" : ""}`
+            : "Unread text on some pages"
+        ),
+        notes.some((note) => note.kind === "pages-skipped") && "Pages missing",
+        notes.some((note) => note.kind === "hidden-left-out") && "Hidden text left out",
+      ].filter(Boolean).join(". ");
+      return why ? [{ name: path.split("/").pop() ?? path, why }] : [];
+    });
   }, [ingestion.validations, settledStatuses]);
   const bigBundle = SPLIT_OUTPUT_ENABLED && tokens > MULTI_OUTPUT_LIMIT;
   // What the removed 32 MB per-file cap used to decide silently, reported
@@ -612,9 +607,8 @@ export function AppFlow({ renderLanding }: AppFlowProps = {}) {
   );
   /**
    * The two populations recognition can read, told apart by format (ADR-0017).
-   * They share every mechanism and differ in one thing: a document's pass starts
-   * by itself, so an unread document is a gap, while an unread image is only an
-   * offer nobody has taken. One count for both would say neither.
+   * An unread scan leaves a gap in the extracted documents. Images and speech
+   * have their own offers.
    */
   const recognition = useMemo(() => {
     const isImage = (d: { format: string }) => isRecognisableImage(d.format);
@@ -643,32 +637,20 @@ export function AppFlow({ renderLanding }: AppFlowProps = {}) {
       offerableImageCount: unreadImages.filter(
         (d) => ingestion.validations[d.path]?.recognitionTried !== true,
       ).length,
-      // The document half of the same question, and the reason a big drop can
-      // hand its bundle back without lying about the scans in it: "never tried"
-      // and "tried and got nothing" want opposite copy, and only the
-      // per-document record can still tell them apart after an append.
-      untriedDocumentCount: untried.length,
       // What the reading bar offers, by kind: only what no pass has been over.
       offerPaths: {
         images: unreadImages.filter((d) => ingestion.validations[d.path]?.recognitionTried !== true).map((d) => d.path),
         speech: unreadMedia.filter((d) => ingestion.validations[d.path]?.recognitionTried !== true).map((d) => d.path),
         scans: untried.map((d) => d.path),
       },
-      // What the deferred row states as the scope of the offer (Q112 O1): how
-      // many had their first pages read anyway, and the pages still to read.
-      // Null when a document's pages are unknown, so no total is made up.
-      deferredScope: {
-        previewed: untried.filter((d) => d.previewed).length,
-        pagesLeft: untried.every((d) => d.pages?.length)
-          ? untried.reduce((sum, d) => sum + (d.pages?.length ?? 0), 0)
-          : null,
-      },
+      pagesLeft: untried.every((d) => d.pages?.length)
+        ? untried.reduce((sum, d) => sum + (d.pages?.length ?? 0), 0)
+        : null,
     };
   }, [ingestion.scannedDocuments, ingestion.unreadDocuments, ingestion.validations]);
 
-  // A stop outranks it. The untouched tail of a stopped pass is untried too,
-  // and "stopped, with N unread" is the more specific of the two things to say.
-  const readDeferred = recognition.untriedDocumentCount > 0 && !ingestion.stoppedReading;
+  const canReadScans = recognition.offerPaths.scans.length > 0;
+  const readOutcome = passOutcome(ingestion.lastPass, ingestion.stoppedReading);
 
   // Whether a bundle was taken while a pass ran, so taking it again once the
   // pass is over can be counted (output_retaken_after_pass). It says whether
@@ -676,9 +658,7 @@ export function AppFlow({ renderLanding }: AppFlowProps = {}) {
   const exportedDuringPass = useRef(false);
   const noteExport = (kind: "copy" | "download" | "share") => {
     setExports((n) => n + 1);
-    // The first-page read behind the result (Q131 O2): once per pass, the
-    // first export that left before its pages landed.
-    if (ingestion.isPreviewing && !exportedDuringPass.current) track("output_taken_during_preview", kind);
+    if (recognition.unreadDocumentCount > 0) track("output_with_unread_scan", kind);
     if (ingestion.isReading) exportedDuringPass.current = true;
     else if (exportedDuringPass.current) {
       exportedDuringPass.current = false;
@@ -854,7 +834,6 @@ export function AppFlow({ renderLanding }: AppFlowProps = {}) {
   const progress = ingestion.progress;
   // The engine's live stage note wins as the heading (Connecting → Listing →
   // Downloading), falling back to the phase name once files start streaming.
-  const isRecognising = progress?.phase === "recognising";
   // Built once: sixty entries through Intl.DisplayNames and a sort, for a
   // control most drops never render.
   const languageOptions = useMemo(() => ocrLanguageOptions(), []);
@@ -869,7 +848,7 @@ export function AppFlow({ renderLanding }: AppFlowProps = {}) {
 
   const readingOffers = offersFor(
     recognition.offerPaths,
-    recognition.deferredScope,
+    recognition.pagesLeft,
     ingestion.stoppedReading,
     (paths) => void ingestion.readSelected(paths, readLocale ?? passLanguage.locale, "continue"),
   );
@@ -926,20 +905,15 @@ export function AppFlow({ renderLanding }: AppFlowProps = {}) {
       ? "Fetching files"
       : progress?.phase === "unpacking"
         ? "Unpacking archive"
-        : isRecognising
-          ? "Reading scanned pages"
-          : "Reading files");
+        : "Reading files");
   const processingDetail =
     progress && progress.total > 0
-      ? `${progress.done} / ${progress.total} ${isRecognising ? "documents" : "files"}`
+      ? `${progress.done} / ${progress.total} files`
       : // A stage with no total to count towards still has a count: the folder
         // walk says how many files it has found so far rather than nothing.
         progress && progress.done > 0
         ? `${progress.done} files found`
         : processingLabel;
-  // The one stage measured in seconds a page rather than files a second, and
-  // the only one anyone would want out of. Say what it is buying before they
-  // decide.
   /**
    * Where the run has got to among its stages. The active one is the stage
    * whose note the engine is showing; a remote fetch narrates its own
@@ -947,12 +921,7 @@ export function AppFlow({ renderLanding }: AppFlowProps = {}) {
    * instead. An unplaceable note leaves the first stage active rather than
    * ticking rows that have not run.
    */
-  const activeStage =
-    progress?.phase === "fetching"
-      ? STAGE.fetch
-      : progress?.phase === "recognising"
-        ? STAGE.recognise
-        : progress?.note;
+  const activeStage = progress?.phase === "fetching" ? STAGE.fetch : progress?.note;
   const processingSteps = useMemo(() => {
     const stages = progress?.stages;
     if (!stages) return undefined;
@@ -973,10 +942,6 @@ export function AppFlow({ renderLanding }: AppFlowProps = {}) {
    * because its sub-stage is a different fact from the stage it sits in.
    */
   const activeStepLabel = processingSteps?.find((s) => s.state === "active")?.label;
-  const processingAside = isRecognising
-    ? "These pages are pictures, not text. Recognition reads the pixels here in your browser, which takes a few seconds a page."
-    : undefined;
-
   const startOver = useCallback(() => {
     if (filesOpen) closeFiles();
     importAbortRef.current?.abort();
@@ -1184,10 +1149,6 @@ export function AppFlow({ renderLanding }: AppFlowProps = {}) {
               processingHeading.replace(/\.\.\.$/, "") === activeStepLabel ? "" : processingHeading
             }
             detail={processingDetail}
-            aside={processingAside}
-            onStop={isRecognising ? ingestion.stopReading : undefined}
-            stopLabel="Skip the scanned pages"
-            stopping={ingestion.isStopping}
             steps={processingSteps}
           />
         )}
@@ -1214,7 +1175,8 @@ export function AppFlow({ renderLanding }: AppFlowProps = {}) {
               readProgress={ingestion.readProgress}
               stoppedReading={ingestion.stoppedReading}
               isStopping={ingestion.isStopping}
-              readDeferred={readDeferred}
+              canReadScans={canReadScans}
+              readOutcome={readOutcome}
               onRead={ingestion.readUnreadDocuments}
               onStopReading={ingestion.stopReading}
               onOfferRead={() => setReadingOpen(true)}
@@ -1287,7 +1249,7 @@ export function AppFlow({ renderLanding }: AppFlowProps = {}) {
                 isStopping: ingestion.isStopping,
                 onStop: ingestion.stopReading,
                 offers: readingOffers,
-                outcome: passOutcome(ingestion.lastPass, ingestion.stoppedReading),
+                outcome: readOutcome,
                 language: {
                   name: ocrLanguageName(passLanguage),
                   fallback: !ingestion.readLanguage && browserLanguageWithoutReader() !== null,

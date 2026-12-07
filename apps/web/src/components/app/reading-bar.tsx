@@ -237,7 +237,7 @@ export function passOutcome(lastPass: LastPass, stopped: boolean): string | null
  */
 export function offersFor(
   paths: { images: string[]; speech: string[]; scans: string[] },
-  scope: { previewed: number; pagesLeft: number | null },
+  pagesLeft: number | null,
   stopped: boolean,
   read: (paths: string[]) => void,
 ): ReadingOffer[] {
@@ -263,18 +263,14 @@ export function offersFor(
   }
   if (scans.length > 0) {
     // Stated in pages, the one thing a reader can weigh the wait by (Q112 O1).
-    const { previewed, pagesLeft } = scope;
     const noun = scans.length === 1 ? "document" : "documents";
     const pages =
       pagesLeft === null ? "" : ` (${pagesLeft.toLocaleString("en-US")} ${pagesLeft === 1 ? "page" : "pages"})`;
     offers.push({
       key: "scans",
       icon: ScanText,
-      text:
-        previewed > 0
-          ? `Read the first pages of ${previewed === scans.length ? "" : `${previewed} of `}${scans.length} ${noun}. The rest${pages} is not read yet, a few seconds a page.`
-          : `${scans.length} ${noun} not read yet${pages}. Reading takes a few seconds a page.`,
-      label: previewed > 0 || stopped ? "Read the rest" : "Read them",
+      text: `${scans.length} ${noun} with unread pages${pages}. Reading takes a few seconds a page.`,
+      label: stopped ? "Read the rest" : "Read scanned pages",
       onRead: () => read(scans),
     });
   }

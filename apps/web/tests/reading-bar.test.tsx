@@ -57,7 +57,7 @@ describe("the reading bar between passes", () => {
     const onChange = vi.fn();
     const offers = offersFor(
       { images: ["a.png"], speech: [], scans: [] },
-      { previewed: 0, pagesLeft: null },
+      null,
       false,
       vi.fn(),
     );
@@ -84,7 +84,7 @@ describe("offersFor", () => {
     const read = vi.fn();
     const offers = offersFor(
       { images: ["a.png"], speech: ["b.mp3", "c.mp3"], scans: [] },
-      { previewed: 0, pagesLeft: null },
+      null,
       false,
       read,
     );
@@ -94,28 +94,15 @@ describe("offersFor", () => {
     expect(read).toHaveBeenCalledWith(["b.mp3", "c.mp3"]);
   });
 
-  // Scans past the auto-read caps (Q112 O1): the offer is stated in pages.
-  const scans = { images: [], speech: [], scans: ["a.pdf", "b.pdf"] };
-
-  it("says the first pages were read and counts the rest", () => {
-    const [offer] = offersFor(scans, { previewed: 2, pagesLeft: 57 }, false, vi.fn());
-    expect(offer.text).toBe(
-      "Read the first pages of 2 documents. The rest (57 pages) is not read yet, a few seconds a page.",
-    );
-    expect(offer.label).toBe("Read the rest");
-  });
-
-  it("names the part of the drop the first pages did not reach", () => {
-    const [offer] = offersFor(scans, { previewed: 1, pagesLeft: 1 }, false, vi.fn());
-    expect(offer.text).toMatch(/^Read the first pages of 1 of 2 documents\. The rest \(1 page\)/);
-  });
-
-  it("keeps the plain offer when nothing was read, and says the rest after a stop", () => {
-    const scope = { previewed: 0, pagesLeft: 1200 };
-    const [fresh] = offersFor(scans, scope, false, vi.fn());
-    expect(fresh.text).toBe("2 documents not read yet (1,200 pages). Reading takes a few seconds a page.");
-    expect(fresh.label).toBe("Read them");
-    expect(offersFor(scans, scope, true, vi.fn())[0].label).toBe("Read the rest");
+  it("names the remaining page count and reads only the offered documents", () => {
+    const scans = { images: [], speech: [], scans: ["a.pdf", "b.pdf"] };
+    const read = vi.fn();
+    const [offer] = offersFor(scans, 1200, false, read);
+    expect(offer.text).toBe("2 documents with unread pages (1,200 pages). Reading takes a few seconds a page.");
+    expect(offer.label).toBe("Read scanned pages");
+    offer.onRead();
+    expect(read).toHaveBeenCalledWith(["a.pdf", "b.pdf"]);
+    expect(offersFor(scans, null, true, read)[0].label).toBe("Read the rest");
   });
 });
 
