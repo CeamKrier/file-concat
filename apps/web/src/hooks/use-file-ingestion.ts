@@ -48,7 +48,6 @@ import {
   ocrLanguageFor,
   type OcrLanguage,
 } from "~/lib/ocr-language";
-import { planPreview } from "~/lib/scan-preview";
 import { parsers, readFetchedPage, readSubtitleTrack, SUBTITLE_TRACK_FORMATS } from "~/lib/parsers";
 import { prepareBatch } from "~/lib/prepare-batch";
 import { extensionOf, mergePruned, NO_EXTENSION, pruneAtDoor, type PrunedAtDoor } from "~/lib/prune-at-door";
@@ -76,16 +75,13 @@ export const STAGE = {
   fetch: "Fetching files...",
   prepare: "Preparing files...",
   read: "Reading files...",
-  recognise: "Reading scanned pages...",
 } as const;
 
 /**
  * Which stages a run will show, decided by the door its files came through:
  * only a dropped folder is walked, only a remote source is fetched.
  *
- * Recognition is in none of them. Whether it runs at all is decided by what
- * the read found, so it joins the end of the list when it starts rather than
- * standing there greyed out through every drop that holds no scan.
+ * Recognition runs after this pipeline, when the user asks for it.
  */
 const BATCH_STAGES = [STAGE.prepare, STAGE.read] as const;
 const DROP_STAGES = [STAGE.scan, ...BATCH_STAGES] as const;
@@ -176,9 +172,7 @@ export type FailedFile = { path: string; error: string };
  * to bytes on disk, not the bytes themselves, so holding a few costs nothing.
  *
  * One list holds both populations and {@link ScannedDocument.format} tells them
- * apart, because everything downstream — the pass, the stop, the language
- * re-read — is identical for the two. What differs is only who starts it: a
- * document's pass begins by itself, an image's never does (ADR-0017).
+ * apart. Reading, stopping and choosing another language use the same pass.
  */
 export type ScannedDocument = {
   path: string;
@@ -189,17 +183,14 @@ export type ScannedDocument = {
    * lost. Absent for a scan, where the whole document is the work.
    */
   pages?: number[];
+  /** Original extraction notes, before any recognition pass narrows their pages. */
+  extractionNotes?: readonly ExtractionNote[];
   /**
    * What extraction did recover, for a document that is already in the bundle
    * with part of itself. The rescue puts its pages back into *this*, so the
    * pages that decoded keep the document's own exact characters.
    */
   text?: string;
-  /**
-   * Its first pages were read on their own because the drop was past the caps
-   * (Q112 O1), so it is in the bundle with `text` and `pages` is the rest.
-   */
-  previewed?: boolean;
 };
 
 /**
@@ -216,28 +207,6 @@ export type ScannedDocument = {
  */
 const SCANNABLE_FORMATS = new Set(["pdf", "docx", "pptx", "odt", "odp", "rtf"]);
 
-/**
- * How much recognition a drop is allowed to start on its own.
- *
- * The auto-start was written for the shape it was measured on: one scan in a
- * drop, read before anyone notices. `ocr_ms` says a pile is a different thing
- * entirely. Recognition over a scanned document runs at seconds to minutes
- * each, so a dozen of them is tens of minutes, and nobody waits that out in a
- * tab with a finished bundle sitting behind it.
- *
- * Count and weight each miss half of it: a few heavy documents and a long list
- * of light ones land in the same place, so both are capped. Past either, the
- * bundle lands first and the read becomes an offer, which is the deal images
- * already get (ADR-0017).
- *
- * Nothing here caps a pass someone asked for. Waiting is only worth refusing
- * when the wait was not chosen.
- */
-const AUTO_READ_MAX_DOCUMENTS = 3;
-const AUTO_READ_MAX_BYTES = 8 * 1024 * 1024;
-
-/** Whether a {@link ScannedDocument} is an image rather than a document — the
- * one thing that decides whether its pass starts by itself. */
 /** Prev order preserved, same path replaced in place, newcomers appended. */
 function mergeByPath<T extends { path: string }>(prev: T[], next: T[]): T[] {
   const byPath = new Map(prev.map((item) => [item.path, item]));
@@ -254,9 +223,8 @@ export function isSpeechMedia(format: string): boolean {
   return SPEECH_FORMATS.has(format);
 }
 
-/** Offered, never read by itself (ADR-0017): an image, or speech. */
-function isOfferOnly(format: string): boolean {
-  return isRecognisableImage(format) || isSpeechMedia(format);
+function isScannedDocument(format: string): boolean {
+  return !isRecognisableImage(format) && !isSpeechMedia(format);
 }
 
 /** A mean confidence as a band of ten, the shape `ocr_conf` records. Averaged
@@ -293,10 +261,8 @@ export type LastPass = { read: number; total: number; failure: ReadFailure | nul
 
 /** Shown while the recogniser and its language data load, before the first file. */
 export const GETTING_READER = "Getting the reader";
-/** The reading bar's note while the held scans' first pages are read (Q131 O2). */
-export const PREVIEW_NOTE = "The first pages of each held scan";
 
-export type IngestPhase = "unpacking" | "reading" | "fetching" | "recognising";
+export type IngestPhase = "unpacking" | "reading" | "fetching";
 /**
  * Live progress for the processing view. `total === 0` means indeterminate.
  * `note` is the current coarse stage ("Listing files", "Downloading files")
@@ -311,7 +277,6 @@ export type IngestProgress = {
    * Every stage this run will pass through, in order, so the processing view
    * can show where in the pipeline it is. A stage's percent restarts at each
    * one, and without the list that reads as the whole thing starting over.
-   * Absent for a single-stage pass (recognition), which has nothing to place.
    */
   stages?: readonly string[];
 } | null;
@@ -336,8 +301,6 @@ export interface FileIngestion {
   unreadDocuments: ScannedDocument[];
   /** True while a recognition pass is running. */
   isReading: boolean;
-  /** True while the pass running is the held scans' first pages (Q131 O2). */
-  isPreviewing: boolean;
   /** Recognition progress, or null when idle. `note` says where inside one
    * long file the pass is (speech: the model download, the position reached). */
   readProgress: ReadProgress;
@@ -360,9 +323,7 @@ export interface FileIngestion {
   /** Live read/fetch progress for the processing view, or null when idle. */
   progress: IngestProgress;
   /**
-   * Re-read {@link unreadDocuments} with recognition and fold whatever it
-   * recovers into the bundle. Resolves to how many documents became readable.
-   * A batch starts this on its own; this is the way back in after a stop.
+   * Read the remaining scanned documents. Resolves to how many became readable.
    */
   readUnreadDocuments: () => Promise<number>;
   /**
@@ -372,7 +333,7 @@ export interface FileIngestion {
    * the subset — the way out when one document in the drop is in a different
    * language from the rest.
    */
-  readSelected: (paths: readonly string[], locale: string) => Promise<number>;
+  readSelected: (paths: readonly string[], locale: string, mode?: "continue" | "reread") => Promise<number>;
   /** Abandon the rest of a recognition pass. Whatever was read stays read. */
   stopReading: () => void;
   /** Put every image's low-confidence reading into the bundle, marked as recognised. */
@@ -457,7 +418,6 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
   const abortRef = useRef<AbortController | null>(null);
   const [isStopping, setIsStopping] = useState(false);
   const [stoppedReading, setStoppedReading] = useState(false);
-  const [isPreviewing, setIsPreviewing] = useState(false);
   const [readLanguage, setReadLanguage] = useState<OcrLanguage | null>(null);
   const [readLanguages, setReadLanguages] = useState<Record<string, OcrLanguage>>({});
   const [pendingReads, setPendingReads] = useState<string[]>([]);
@@ -482,10 +442,6 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
    * a total that is bounded by the same engine either way, and would make the
    * progress count meaningless.
    *
-   * Takes its work and its language as arguments rather than reading state, so
-   * a batch can start this the moment it knows what failed, without waiting a
-   * render for the state to land.
-   *
    * The result is authoritative for every document it was given: one that reads
    * joins the bundle, one that does not is taken back out of it. That is what
    * makes a re-read in another language safe to run over documents an earlier
@@ -495,15 +451,8 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
    * so Copy and Download stay open throughout and take whatever is in.
    */
   const readDocuments = useCallback(
-    async (
-      documents: readonly ScannedDocument[],
-      language: OcrLanguage,
-      // The rail this pass belongs to, when it is the tail of a run. A pass
-      // started by hand from the result screen has no rail and passes none.
-      stages?: readonly string[],
-    ) => {
-      // A ref, not `isReading`: the auto-start fires from inside the ingest that
-      // produced the work, where a state read is a render behind.
+    async (documents: readonly ScannedDocument[], language: OcrLanguage) => {
+      // Two clicks can reach the same render before isReading updates.
       if (documents.length === 0 || readingRef.current) return 0;
       readingRef.current = true;
       const controller = new AbortController();
@@ -515,26 +464,21 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
       setLastPass(null);
       setPendingReads(documents.map((d) => d.path));
       setReadProgress({ done: 0, total: documents.length });
-      // Also on the ingest channel, because a batch awaits this: recognition is
-      // the last stage of the drop, not something happening behind a result that
-      // already claims to be ready.
-      setProgress({
-        phase: "recognising",
-        done: 0,
-        total: documents.length,
-        note: STAGE.recognise,
-        stages,
-      });
       // Held for the whole pass, so every document is read the same way and the
       // name reported afterwards is the one that was actually used.
       setReadLanguage(language);
 
+      const scansRequested: Tally = new Map();
+      for (const document of documents) {
+        if (isScannedDocument(document.format)) {
+          addToTally(scansRequested, document.format, document.file.size);
+        }
+      }
+      trackTally("ocr_scan_requested", scansRequested);
+
       const recovered: Tally = new Map();
-      // Images only, both of them: `ocr_read` is measured against `ocr_offered`
-      // and documents are never offered, so mixing them in would make the ratio
-      // mean nothing (ADR-0017).
+      // Image and speech counters keep their original format groups.
       const imagesRead: Tally = new Map();
-      // The same for speech, against `asr_offered`.
       const mediaRead: Tally = new Map();
       // The videos among them whose frames gave text, against `frames_read`.
       const framesRead: Tally = new Map();
@@ -561,21 +505,30 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
         unread: ScannedDocument | undefined,
         validation: ValidationRecord | undefined,
         unreadPages: readonly number[] = [],
+        extractionNotes?: readonly ExtractionNote[],
       ) => {
         // Keep only took the pass away: this document is no longer in the set.
         if (abortRef.current !== controller) return;
+        setPendingReads((prev) => prev.filter((p) => p !== path));
+        // No new text for a document already in the bundle: keep its text,
+        // language and remaining page offer from the preceding read.
+        if (!entry && !unread) return;
         setEntries((prev) => {
-          if (unread) return prev.filter((e) => e.path !== path);
-          if (!entry) return prev;
+          if (!entry) return prev.filter((e) => e.path !== path);
           return prev.some((e) => e.path === path)
             ? prev.map((e) => (e.path === path ? entry : e))
             : [...prev, entry];
         });
         if (validation) {
           setValidations((prev) => {
-            const notes = afterRecognition(prev[path]?.notes, unreadPages);
-            const kept = { ...validation, ...(prev[path]?.explicit ? { explicit: true as const } : {}) };
-            return { ...prev, [path]: validation.included && notes.length ? { ...kept, notes } : kept };
+            const notes = validation.included
+              ? afterRecognition(extractionNotes ?? prev[path]?.notes, unreadPages)
+              : (prev[path]?.notes ?? []);
+            const kept = {
+              ...validation,
+              ...(prev[path]?.explicit ? { explicit: true as const } : {}),
+            };
+            return { ...prev, [path]: notes.length ? { ...kept, notes } : kept };
           });
         }
         // Which language each document ended up read in, so a scoped pass never
@@ -590,8 +543,10 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
         // documents it was never given keep the standing they already had. A
         // stop leaves the tail untouched rather than failed, so stopping a
         // re-read can never throw away an earlier pass's good text.
-        setUnreadDocuments((prev) => [...prev.filter((d) => d.path !== path), ...(unread ? [unread] : [])]);
-        setPendingReads((prev) => prev.filter((p) => p !== path));
+        setUnreadDocuments((prev) => [
+          ...prev.filter((d) => d.path !== path),
+          ...(unread ? [unread] : []),
+        ]);
       };
 
       try {
@@ -601,8 +556,11 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
         if (documents.some((d) => !isSpeechMedia(d.format))) {
           setReadProgress({ done: 0, total: documents.length, note: GETTING_READER });
           try {
-            trackAmount("ocr_ready_ms", { n: await prepareReader(language.code, controller.signal) });
+            const readyMs = await prepareReader(language.code, controller.signal);
+            if (abortRef.current !== controller) return 0;
+            trackAmount("ocr_ready_ms", { n: readyMs });
           } catch (error) {
+            if (abortRef.current !== controller) return 0;
             if (controller.signal.aborted) {
               setStoppedReading(true);
               trackAmount("read_stopped", { n: documents.length });
@@ -639,9 +597,11 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
               // model download and the position reached, as one file can be the
               // whole pass.
               addToTally(mediaRead, document.format, document.file.size);
-              const recording = await readRecording(document.file, document.format, language, controller.signal, (note) =>
-                setReadProgress({ done: i, total: documents.length, note }),
-              );
+              const recording = await readRecording(document.file, document.format, language, controller.signal, (note) => {
+                if (abortRef.current === controller) {
+                  setReadProgress({ done: i, total: documents.length, note });
+                }
+              });
               if (recording.seen) addToTally(framesRead, document.format, document.file.size);
               text = recording.text;
             } else if (isRecognisableImage(document.format)) {
@@ -664,41 +624,49 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
                   bytes,
                   document.pages,
                   language.code,
-                  (done, total) =>
-                    setProgress({
-                      phase: "recognising",
-                      done: i,
-                      total: documents.length,
-                      note: `Page ${done + 1} of ${total}`,
-                      stages,
-                    }),
+                  (done, total) => {
+                    if (abortRef.current === controller) {
+                      setReadProgress({ done: i, total: documents.length, note: `Page ${done + 1} of ${total}` });
+                    }
+                  },
                   controller.signal,
                 );
                 pagesLeft = document.pages.filter((page) => !read.has(page));
                 if (read.size > 0) {
                   text = document.text
                     ? replacePages(document.text, read)
-                    : [...read.values()].join("\n\n");
+                    : markedPages(document.pages, read);
                 }
               } else {
                 ({ text } = await readWithOcr(bytes, language.code, controller.signal));
               }
             }
+            if (abortRef.current !== controller) return 0;
             if (text) {
-              addToTally(recovered, document.format, document.file.size);
+              // A useful partial read is not a fully recovered document.
+              const remaining =
+                pagesLeft.length > 0 ? { ...document, pages: pagesLeft, text } : undefined;
+              if (!remaining) addToTally(recovered, document.format, document.file.size);
               const entry: ContentEntry = { path: document.path, content: text, recognised: true };
               readEntries.push(entry);
-              merge(document.path, entry, undefined, {
-                included: true,
-                classification: "text",
-                size: document.file.size,
-                type: document.file.type || "application/octet-stream",
-                // A document's text was extracted and then patched by
-                // recognition; an image's was never extracted at all, and
-                // saying so would put a PNG under "text extracted from 1
-                // document". The bundle's recognition line covers both.
-                ...(isOfferOnly(document.format) ? {} : { extracted: true }),
-              }, pagesLeft);
+              merge(
+                document.path,
+                entry,
+                remaining,
+                {
+                  included: true,
+                  classification: "text",
+                  size: document.file.size,
+                  type: document.file.type || "application/octet-stream",
+                  // A document's text was extracted and then patched by
+                  // recognition; an image's was never extracted at all, and
+                  // saying so would put a PNG under "text extracted from 1
+                  // document". The bundle's recognition line covers both.
+                  ...(isScannedDocument(document.format) ? { extracted: true } : {}),
+                },
+                pagesLeft,
+                document.extractionNotes,
+              );
             } else if (!document.text) {
               // Recognition found nothing: an encrypted PDF, a page with no
               // writing on it, or a language this pass read it in cannot see.
@@ -717,7 +685,7 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
                 type: document.file.type || "application/octet-stream",
                 recognitionTried: true,
                 ...(guess ? { guess } : {}),
-              }, pagesLeft);
+              });
             } else {
               // A document that came here with text of its own and gained
               // nothing is left exactly as it was. It is already in the bundle
@@ -727,6 +695,7 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
               merge(document.path, undefined, undefined, undefined);
             }
           } catch (error) {
+            if (abortRef.current !== controller) return 0;
             // A stop now throws out of the reader mid-document. That document
             // was interrupted, not tried and found wanting, so it goes back to
             // the standing it arrived with rather than becoming a failure,
@@ -761,13 +730,6 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
             }
           }
           setReadProgress({ done: i + 1, total: documents.length });
-          setProgress({
-            phase: "recognising",
-            done: i + 1,
-            total: documents.length,
-            note: STAGE.recognise,
-            stages,
-          });
         }
 
         // What recognition rescued, against the `extract_failed` rows of the same
@@ -797,147 +759,29 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
         return readEntries.length;
       } finally {
         readingRef.current = false;
-        abortRef.current = null;
-        setIsStopping(false);
-        setIsReading(false);
-        setReadProgress(null);
-        setPendingReads([]);
-        setLastPass({ read: readEntries.length, total: documents.length, failure });
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+          setIsStopping(false);
+          setIsReading(false);
+          setReadProgress(null);
+          setPendingReads([]);
+          setLastPass({ read: readEntries.length, total: documents.length, failure });
+        }
         void releaseReader();
       }
     },
     [],
   );
 
-  /**
-   * The first pages of the scans a drop's caps held back (Q112 O1), read behind
-   * the result once it is on screen (Q131 O2): the wait in front of it ran to
-   * minutes. Each document joins the bundle as its pages land, the way the hand
-   * pass does (Q7 O2), and Copy and Download take what is in. The rest of each
-   * stays an offer, with its pages counted, the way a PDF viewer reads the page
-   * in view and leaves the whole document to a press.
-   *
-   * Not {@link readDocuments}: that pass is authoritative for what it is given,
-   * so a document read in part would come out of it counted as rescued and its
-   * other pages gone from its note. Here it joins the bundle as a document with
-   * pages still to read, which is the shape the rescue of a text PDF's scanned
-   * pages already takes, and the existing pass reads the rest into it.
-   *
-   * Start over and Keep only take the pass away (`abortRef`), and from then on
-   * it writes nothing, not even its counters: its documents are gone, and a
-   * merge would put one back into a bundle someone just pruned. The same check
-   * PDF.js makes before each write of a search that outlived its document.
-   */
-  const previewScans = useCallback(
-    async (documents: readonly ScannedDocument[], language: OcrLanguage) => {
-      const { read: plan, skipped } = planPreview(documents);
-      // Why each held document got no first pages, so a Run in `ocr_deferred`
-      // without `ocr_previewed` says which of six things happened to it.
-      const skips: Tally = new Map();
-      const failureKinds: Tally = new Map();
-      for (const { document, reason } of skipped) addToTally(skips, reason, document.file.size);
-      if (plan.length === 0 || readingRef.current) {
-        trackTally("ocr_preview_skipped", skips);
-        return;
-      }
-      readingRef.current = true;
-      const startedAt = performance.now();
-      const controller = new AbortController();
-      abortRef.current = controller;
-      const current = () => abortRef.current === controller;
-      setIsStopping(false);
-      setStoppedReading(false);
-      setIsReading(true);
-      setIsPreviewing(true);
-      setPendingReads(plan.map(({ document }) => document.path));
-      setReadProgress({ done: 0, total: plan.length, note: PREVIEW_NOTE });
-      const previewed: Tally = new Map();
-      const recovered: Tally = new Map();
-      const opened = new Set<string>();
-      try {
-        for (let i = 0; i < plan.length; i++) {
-          const { document, first } = plan[i];
-          if (controller.signal.aborted) break;
-          opened.add(document.path);
-          try {
-            const bytes = new Uint8Array(await document.file.arrayBuffer());
-            const read = await readPdfPagesWithOcr(bytes, first, language.code, undefined, controller.signal);
-            if (!current()) return;
-            // Nothing legible on the first pages: left as the caps left it,
-            // held and offered, since the pages after them were never looked at.
-            if (read.size === 0) {
-              addToTally(skips, controller.signal.aborted ? "stopped" : "blank", document.file.size);
-              continue;
-            }
-            const pages = document.pages ?? [];
-            const unread = pages.filter((page) => !read.has(page));
-            const text = markedPages(pages, read);
-            const entry: ContentEntry = { path: document.path, content: text, recognised: true };
-            const validation: ValidationRecord = {
-              included: true,
-              classification: "text",
-              size: document.file.size,
-              type: document.file.type || "application/octet-stream",
-              extracted: true,
-              ...(unread.length > 0 ? { notes: [{ kind: "pages-scanned", count: unread.length, pages: unread }] } : {}),
-            };
-            // A short scan the byte cap held can be read whole by its first
-            // pages. Then it is rescued like any other, and counted that way.
-            const rest = unread.length === 0 ? null : { ...document, pages: unread, text, previewed: true };
-            addToTally(rest ? previewed : recovered, document.format, document.file.size);
-            setEntries((prev) => [...prev.filter((e) => e.path !== document.path), entry]);
-            setValidations((prev) => ({
-              ...prev,
-              [document.path]: { ...validation, ...(prev[document.path]?.explicit ? { explicit: true as const } : {}) },
-            }));
-            setUnreadDocuments((prev) => prev.flatMap((d) => (d.path !== document.path ? [d] : rest ? [rest] : [])));
-            setReadLanguage(language);
-            setReadLanguages((prev) => ({ ...prev, [document.path]: language }));
-          } catch (error) {
-            if (!current()) return;
-            if (controller.signal.aborted) {
-              addToTally(skips, "stopped", document.file.size);
-              break;
-            }
-            addToTally(skips, "error", document.file.size);
-            addToTally(failureKinds, errorKind("preview", error), document.file.size);
-            console.error(`First-page recognition failed for ${document.path}:`, error);
-          } finally {
-            if (current()) {
-              setPendingReads((prev) => prev.filter((p) => p !== document.path));
-              setReadProgress({ done: i + 1, total: plan.length, note: PREVIEW_NOTE });
-            }
-          }
-        }
-        if (controller.signal.aborted) setStoppedReading(true);
-        for (const { document } of plan) {
-          if (!opened.has(document.path)) addToTally(skips, "stopped", document.file.size);
-        }
-        // How long the read behind the result took. Not `ocr_ms`, which stays the
-        // mark of a pass someone chose.
-        trackAmount("ocr_preview_ms", { n: performance.now() - startedAt });
-        trackTally("ocr_preview_skipped", skips);
-        trackTally("ocr_failed_kind", failureKinds);
-        // Its own counter, never `ocr_recovered`: a document read in part is not
-        // rescued, and the clean-Run measure reads that counter as whole.
-        trackTally("ocr_previewed", previewed);
-        trackTally("ocr_recovered", recovered);
-      } finally {
-        readingRef.current = false;
-        // A superseded pass leaves the screen to whatever took it away.
-        if (current()) {
-          abortRef.current = null;
-          setIsStopping(false);
-          setIsReading(false);
-          setIsPreviewing(false);
-          setReadProgress(null);
-          setPendingReads([]);
-        }
-        void releaseReader();
-      }
-    },
-    [],
-  );
+  const cancelReading = useCallback(() => {
+    if (!abortRef.current) return;
+    abortRef.current.abort();
+    abortRef.current = null;
+    setIsReading(false);
+    setIsStopping(false);
+    setReadProgress(null);
+    setPendingReads([]);
+  }, []);
 
   const ingestBatch = useCallback(
     async (
@@ -955,6 +799,10 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
       prunedAtDoor: PrunedAtDoor | null = null,
     ) => {
       const append = options?.append;
+      // A late read must not replace a file from the incoming batch at the same path.
+      cancelReading();
+      setLastPass(null);
+      setStoppedReading(false);
       const startedAt = performance.now();
       // Everything recorded below belongs to this Run (ADR-0014): one drop and
       // everything that follows it until the next drop replaces it.
@@ -1091,10 +939,15 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
             // into a text PDF. Recognition can read them by drawing them, and the
             // notes say which ones — so this is a second reason to keep the file
             // handle, beside a document that came back with nothing at all.
-            const lostPages = (notes ?? [])
-              .filter((note) => note.kind === "text-undecodable" || note.kind === "pages-scanned")
-              .flatMap((note) => note.pages ?? [])
-              .sort((a, b) => a - b);
+            const lostPages = [
+              ...new Set(
+                (notes ?? [])
+                  .filter(
+                    (note) => note.kind === "text-undecodable" || note.kind === "pages-scanned",
+                  )
+                  .flatMap((note) => note.pages ?? []),
+              ),
+            ].sort((a, b) => a - b);
             if (text) {
               nextEntries.push({ path, content: text });
               // Which reader of the format's chain produced it, so a fallback's
@@ -1108,6 +961,7 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
                   format: route.format,
                   file: entry.file,
                   pages: lostPages,
+                  extractionNotes: notes,
                   text,
                 });
               }
@@ -1136,7 +990,7 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
                   path,
                   format: route.format,
                   file: entry.file,
-                  ...(lostPages.length > 0 ? { pages: lostPages } : {}),
+                  ...(lostPages.length > 0 ? { pages: lostPages, extractionNotes: notes } : {}),
                 });
               }
               nextValidations[path] = {
@@ -1145,6 +999,7 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
                 classification: "binary",
                 size,
                 type,
+                ...(lostPages.length > 0 ? { notes } : {}),
               };
             }
           } catch (error) {
@@ -1369,49 +1224,25 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
       // was right.
       trackTally("ocr_offered", imagesOffered);
       trackTally("asr_offered", mediaOffered);
+      const scansOffered: Tally = new Map();
+      for (const document of nextUnread) {
+        if (isScannedDocument(document.format)) {
+          addToTally(scansOffered, document.format, document.file.size);
+        }
+      }
+      trackTally("ocr_scan_offered", scansOffered);
 
       // The same drop, said in Clarity's vocabulary so the recording can be
       // found later (ADR-0016). Classes only: which kinds of content we failed
       // to read, never which extension.
       const gaps: string[] = [];
-      if (unreadable.size > 0) gaps.push("unreadable");
+      if (unreadable.size > 0) gaps.push("unreadable");
       if (readFailed.size > 0) gaps.push("read_failed");
       if (extractFailed.size > 0) gaps.push("extract_failed");
       if (archiveUnsupported.size > 0) gaps.push("archive_unsupported");
       tagDrop(totalBytes, gaps);
-
-      // Recognition runs as the drop's last stage, awaited, so the processing
-      // view carries it and the result is complete the moment it appears. Only
-      // ever over documents that already came back empty, so a drop with no
-      // scan in it never touches this. Awaited last so the counters above are
-      // the drop's own, unmixed with what recognition then rescued.
-      //
-      // Images are filtered out and left for the offer: a document earned its
-      // pass by failing an honest attempt first, and an image offers no such
-      // evidence (ADR-0017). A drop with one scan and twenty-six screenshots
-      // reads the scan and offers the screenshots.
-      const autoRead = nextUnread.filter((d) => !isOfferOnly(d.format));
-      const autoReadBytes = autoRead.reduce((sum, d) => sum + d.file.size, 0);
-      if (autoRead.length > 0) {
-        if (autoRead.length <= AUTO_READ_MAX_DOCUMENTS && autoReadBytes <= AUTO_READ_MAX_BYTES) {
-          await readDocuments(autoRead, browserOcrLanguage(), [...stages, STAGE.recognise]);
-        } else {
-          // The bundle is already assembled at this point, so declining the
-          // pass is what releases it. Recorded by format, because whether the
-          // offer is then taken is the only thing that says whether this was
-          // the right trade. Nothing else is stored: which documents no pass
-          // has opened is already legible from their own validation records,
-          // and a Run-level flag beside them would be wrong first on an append.
-          const deferred: Tally = new Map();
-          for (const d of autoRead) addToTally(deferred, d.format, d.file.size);
-          trackTally("ocr_deferred", deferred);
-          // Not awaited (Q131 O2): the result shows now and the first pages land
-          // in it as they are read, on the result screen's own reading bar.
-          void previewScans(autoRead, browserOcrLanguage());
-        }
-      }
     },
-    [config, readDocuments, previewScans],
+    [cancelReading, config],
   );
 
   const ingestRepo = useCallback(
@@ -1614,11 +1445,9 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
 
 
   const readUnreadDocuments = useCallback(
-    // Speech is left out: its first pass downloads a model of up to 244 MB,
-    // which only the reading dialog names before it is spent.
     () =>
       readDocuments(
-        unreadDocuments.filter((d) => !isSpeechMedia(d.format)),
+        unreadDocuments.filter((d) => isScannedDocument(d.format)),
         readLanguage ?? browserOcrLanguage(),
       ),
     [readDocuments, unreadDocuments, readLanguage],
@@ -1635,7 +1464,7 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
    * control, instead of N controls and N pieces of state to keep straight.
    */
   const readSelected = useCallback(
-    (paths: readonly string[], locale: string) => {
+    (paths: readonly string[], locale: string, mode: "continue" | "reread" = "reread") => {
       const language = ocrLanguageFor([locale]);
       // Against `ocr_lang`, this counts how often the *browser's* settings were
       // the wrong guess, so it is measured against that guess and not against
@@ -1643,12 +1472,15 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
       // language we chose for you is not an override of it.
       if (language.code !== browserOcrLanguage().code) track("ocr_lang_changed", language.code);
       const chosen = new Set(paths);
+      // An offer finishes the pages still missing; the dialog can explicitly
+      // re-read the original selection in another language.
+      const documents = mode === "continue" ? unreadDocuments : scannedDocuments;
       return readDocuments(
-        scannedDocuments.filter((d) => chosen.has(d.path)),
+        documents.filter((d) => chosen.has(d.path)),
         language,
       );
     },
-    [readDocuments, scannedDocuments],
+    [readDocuments, scannedDocuments, unreadDocuments],
   );
 
   /**
@@ -1716,17 +1548,7 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
    * way a replacing drop leaves them.
    */
   const keepOnly = useCallback((paths: readonly string[]) => {
-    // A pass still reading would put a pruned document back, so this ends it.
-    // The first-page read writes nothing more; a hand pass reports a stop.
-    if (abortRef.current) {
-      abortRef.current.abort();
-      abortRef.current = null;
-      setIsReading(false);
-      setIsPreviewing(false);
-      setIsStopping(false);
-      setReadProgress(null);
-      setPendingReads([]);
-    }
+    cancelReading();
     const kept = new Set(paths);
     const rows = <T extends { path: string }>(prev: T[]) =>
       prev.filter((row) => kept.has(row.path));
@@ -1739,7 +1561,7 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
     setUnreadDocuments(rows);
     setReadLanguages(keyed);
     setSourceUrl(null);
-  }, []);
+  }, [cancelReading]);
 
   const reset = useCallback(() => {
     setEntries([]);
@@ -1748,13 +1570,7 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
     setPruned(null);
     setScannedDocuments([]);
     setUnreadDocuments([]);
-    // Abandons a pass still in flight; its own `finally` clears the rest.
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setIsReading(false);
-    setIsPreviewing(false);
-    setIsStopping(false);
-    setReadProgress(null);
+    cancelReading();
     setStoppedReading(false);
     setReadLanguage(null);
     setReadLanguages({});
@@ -1768,7 +1584,7 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
     setExpandedArchive(false);
     setProgress(null);
     dragCounter.current = 0;
-  }, []);
+  }, [cancelReading]);
 
   return {
     entries,
@@ -1777,7 +1593,6 @@ export function useFileIngestion(config: ProcessingConfig): FileIngestion {
     pruned,
     unreadDocuments,
     isReading,
-    isPreviewing,
     readProgress,
     recoveredDocuments,
     scannedDocuments,

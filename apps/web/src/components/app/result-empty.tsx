@@ -47,22 +47,15 @@ type ResultEmptyProps = {
   stoppedReading?: boolean;
   /** True while a stop is asked for and the pass has not ended yet. */
   isStopping?: boolean;
-  /**
-   * True when no pass has been started over these at all, because the drop was
-   * too big to read unasked. Distinct from `stoppedReading`, and from neither
-   * being set: those mean "tried some" and "tried, found nothing", and both
-   * would be untrue here.
-   */
-  readDeferred?: boolean;
+  /** True when a scan can still be read on request. */
+  canReadScans?: boolean;
+  /** Status of the last pass, if it stopped or hit a recoverable error. */
+  readOutcome?: string | null;
   /** Run recognition over the unread documents; resolves to how many became readable. */
   onRead?: () => Promise<number>;
   /** Abandon the rest of a running pass. */
   onStopReading?: () => void;
-  /**
-   * Open the reading dialog. Only for `recognisable`: an image's pass is never
-   * automatic, and the language and the subset are both worth choosing before
-   * spending seconds an image (ADR-0017).
-   */
+  /** Open the reading dialog to choose which files and language to read. */
   onOfferRead?: () => void;
   /**
    * For `guessed`: how many images were read, how many came back with writing
@@ -128,14 +121,6 @@ const COPY: Record<EmptyKind, { icon: LucideIcon; title: string; body: string; c
     body: "FileConcat unpacks .zip, .tar, .gz, .7z, .rar, .bz2 and .xz archives in your browser, but this one would not open. It may be damaged, password-protected, or packed with a method the browser's reader lacks. Unzip it on your computer, then drop the folder.",
     cta: "Start over",
   },
-  // The one variant that is not a dead end at all: the documents opened fine,
-  // there is simply nothing in them a reader can turn into characters, and
-  // reading them is already under way by the time anyone sees this. The CTA is
-  // the way back in after a stop.
-  //
-  // Two different causes land here and the copy has to hold both, because a
-  // document whose fonts carry no character map is not a scan and saying it is
-  // would be a plain untruth on the screen that explains the failure.
   scanned: {
     icon: ScanText,
     title: "These pages can't be read as text",
@@ -254,7 +239,8 @@ export function ResultEmpty({
   readProgress = null,
   stoppedReading = false,
   isStopping = false,
-  readDeferred = false,
+  canReadScans = false,
+  readOutcome,
   onRead,
   onStopReading,
   onOfferRead,
@@ -386,9 +372,11 @@ export function ResultEmpty({
           progress={readProgress}
           stopped={stoppedReading}
           stopping={isStopping}
-          deferred={readDeferred}
+          canReadScans={canReadScans}
+          outcome={readOutcome}
           onRead={onRead}
           onStop={onStopReading}
+          onOfferRead={onOfferRead}
           onStartOver={onStartOver}
           onAdjust={onAdjust}
         />
@@ -651,27 +639,17 @@ function InFlight({
   );
 }
 
-/**
- * The scanned variant's action. Four states, in the order a person meets them:
- * deferred (the drop was too big to read unasked), running, stopped, and the
- * honest dead end when recognition found nothing either. A success never
- * renders here: the moment a document becomes readable the flow has a bundle,
- * and the result screen replaces this one.
- *
- * Deferred and stopped share their shape and not their words. Both offer the
- * pass, but "read the rest" is a plain untruth where there is no first part,
- * and the dead-end copy below would be a worse one: it says recognition looked
- * and found nothing, and here it never looked.
- */
 function ReadAction({
   label,
   isReading,
   progress,
   stopped,
   stopping,
-  deferred,
+  canReadScans,
+  outcome,
   onRead,
   onStop,
+  onOfferRead,
   onStartOver,
   onAdjust,
 }: {
@@ -680,9 +658,11 @@ function ReadAction({
   progress: { done: number; total: number; note?: string } | null;
   stopped: boolean;
   stopping?: boolean;
-  deferred?: boolean;
+  canReadScans?: boolean;
+  outcome?: string | null;
   onRead: () => Promise<number>;
   onStop?: () => void;
+  onOfferRead?: () => void;
   onStartOver: () => void;
   onAdjust?: () => void;
 }) {
@@ -702,41 +682,14 @@ function ReadAction({
   ) : null;
   if (isReading) return <InFlight progress={progress} stopping={stopping} onStop={onStop} />;
 
-  // Never started, because starting would have meant a wait nobody agreed to.
-  // The one state where the sentence has to say why nothing happened, or the
-  // screen reads as a failure of the tool rather than a choice it left open.
-  if (deferred) {
-    return (
-      <>
-        <p className="text-ink-secondary mx-auto mt-6 max-w-[440px] text-[14px] leading-relaxed">
-          Recognition did not read this drop on its own: it is large enough that the whole of it
-          would have been a long wait nobody chose.
-        </p>
-        <div className="mt-6 flex flex-col items-center gap-3">
-          <button
-            type="button"
-            onClick={() => void onRead()}
-            className="bg-primary text-primary-foreground rounded-input focus-visible:ring-ring focus-visible:ring-offset-background inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold transition-[filter] duration-150 hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
-          >
-            <ScanText className="h-4 w-4" strokeWidth={2} />
-            Read them
-          </button>
-          <button
-            type="button"
-            onClick={onStartOver}
-            className="text-ink-muted hover:text-ink focus-visible:ring-ring focus-visible:ring-offset-background rounded-sm px-2 py-1 text-[13px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
-          >
-            Start over
-          </button>
-          {adjustLink}
-        </div>
-      </>
-    );
-  }
+  const readOptions = onOfferRead && (
+    <button type="button" onClick={onOfferRead} className={QUIET_BUTTON}>
+      <Languages className="h-4 w-4" />
+      Choose files or language
+    </button>
+  );
 
-  // Stopped with nothing recovered, so the screen never changed. Offer the way
-  // back in; the pages already read (if any) took the flow to the result view.
-  if (stopped) {
+  if (stopped || canReadScans) {
     return (
       <div className="mt-7 flex flex-col items-center gap-3">
         <button
@@ -745,8 +698,9 @@ function ReadAction({
           className="bg-primary text-primary-foreground rounded-input focus-visible:ring-ring focus-visible:ring-offset-background inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold transition-[filter] duration-150 hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
         >
           <ScanText className="h-4 w-4" strokeWidth={2} />
-          {label}
+          {stopped ? label : "Read scanned pages"}
         </button>
+        {outcome && <p role="status" className="text-ink-secondary text-sm">{outcome}</p>}
         <button
           type="button"
           onClick={onStartOver}
@@ -754,6 +708,7 @@ function ReadAction({
         >
           Start over
         </button>
+        {readOptions}
         {adjustLink}
       </div>
     );
@@ -773,6 +728,7 @@ function ReadAction({
         >
           Start over
         </button>
+        {readOptions}
         {adjustLink}
       </div>
     </>

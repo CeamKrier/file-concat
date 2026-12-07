@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { gzipSync, strToU8, zipSync } from "fflate";
+import { gzipSync, strToU8, unzipSync, zipSync } from "fflate";
 import { RECOGNISABLE_IMAGE_FORMATS } from "../src/file-processing/binary-signatures";
-import { routeBytes } from "../src/file-processing/routing";
+import { extractOfficeDocument } from "../src/file-processing/parsers/officeparser";
+import { ROUTER_SNIFF_BYTES, routeBytes } from "../src/file-processing/routing";
 import {
   makeTar,
   minimalDocx,
@@ -21,6 +22,19 @@ describe("routeBytes", () => {
       parserId: "office",
       format: "docx",
     });
+  });
+
+  it("finds an Office package behind a large ZIP member before and after an Office read", async () => {
+    const docx = zipSync(
+      { "docProps/thumbnail.jpeg": new Uint8Array(20_000), ...unzipSync(minimalDocx("large thumbnail")) },
+      { level: 0 },
+    );
+    const route = () => routeBytes(docx.subarray(0, ROUTER_SNIFF_BYTES), () => docx);
+    const expected = { kind: "extract", parserId: "office", format: "docx" };
+
+    expect(await route()).toEqual(expected);
+    expect((await extractOfficeDocument(minimalDocx("hello"), { format: "docx" })).text).toContain("hello");
+    expect(await route()).toEqual(expected);
   });
 
   it("routes the macro-enabled and template variants to the office parser too", async () => {

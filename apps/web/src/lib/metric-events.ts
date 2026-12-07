@@ -353,12 +353,19 @@ export const METRIC_EVENTS = [
    * An image a recognition pass actually **opened**, by format: `n` files
    * totalling `b` bytes. A strict subset of `ocr_offered` in the same Run.
    *
-   * Images only, so the ratio to `ocr_offered` means something. A document's
-   * pass usually starts by itself, and a document is counted by `ocr_recovered`
-   * alone; the exception is a drop too big to read unasked, which writes
-   * `ocr_deferred` and then looks like an image from here on.
+   * Document recognition has its own counters below.
    */
   "ocr_read",
+  /**
+   * Documents with pages eligible for recognition, by format. The end of
+   * ingest records n files and b bytes. Includes partially extracted PDFs.
+   */
+  "ocr_scan_offered",
+  /**
+   * Documents selected for a recognition pass, by format, when it starts.
+   * Includes language retries and requests that fail to load the reader.
+   */
+  "ocr_scan_requested",
   /**
    * Audio, or a video with no subtitle track, that speech to text was
    * **offered** over, by router format (`mp3`, `iso-bmff`, `matroska`, ...):
@@ -381,7 +388,7 @@ export const METRIC_EVENTS = [
    */
   "frames_read",
   /**
-   * Scanned documents a drop declined to read on its own, by format: `n` files
+   * Historical. Scanned documents a drop declined to read on its own, by format: `n` files
    * totalling `b` bytes. Written once per Run, at the end of ingest, when the
    * queue is past the auto-read caps in `use-file-ingestion.ts`.
    *
@@ -490,6 +497,12 @@ export const METRIC_EVENTS = [
    * often the background read arrives too late to be in what people take.
    */
   "output_taken_during_preview",
+  /**
+   * A successful text bundle export while the run held at least one
+   * document still eligible for scan recognition. Value is copy, download
+   * or share. A person may be exporting only the files they need.
+   */
+  "output_with_unread_scan",
   /**
    * Why a Run that dropped files combined none of them: one row per exclusion
    * reason, `n` files each. Written once per Run, and only when the bundle came

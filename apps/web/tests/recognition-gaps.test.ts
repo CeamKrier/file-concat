@@ -17,7 +17,16 @@ describe("recognitionGaps", () => {
     expect(JSON.stringify(summary)).toContain("16.png");
   });
 
-  it("leaves out files that already have a status or were never opened", () => {
+  it("names a scanned PDF before recognition starts", () => {
+    const gaps = recognitionGaps(
+      [{ path: "scan.pdf" }],
+      { "scan.pdf": { included: false, classification: "binary", reason: "No extractable text" } },
+      new Set(),
+    );
+    expect(summarizeExclusions(gaps)).toEqual({ unextractable: ["scan.pdf"] });
+  });
+
+  it("leaves out listed files and images that were never opened", () => {
     const paths = recognitionGaps(unread, validations, new Set(["15.png"])).map((g) => g.path);
     expect(paths).toEqual(["13.png", "16.png"]);
     expect(recognitionGaps(unread, validations, new Set(["13.png", "15.png", "16.png"]))).toEqual([]);

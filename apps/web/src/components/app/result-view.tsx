@@ -503,7 +503,7 @@ export function ResultView({
         count: extractedFiles.length,
         label: "extracted",
         tone: "quiet",
-        lead: "Text was pulled out of a document rather than read as file bytes. All of it is in the bundle.",
+        lead: "Text extracted from these documents is in the bundle.",
         items: extractedFiles.map((name) => ({ name })),
       },
       {
@@ -511,7 +511,7 @@ export function ResultView({
         count: partialDocuments.length,
         label: "partly read",
         tone: "warn",
-        lead: "The text in the bundle is real, but not all of what the file holds. A model reading the bundle has no way to know that.",
+        lead: "These documents have known gaps listed in the bundle.",
         items: partialDocuments,
       },
       {

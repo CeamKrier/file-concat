@@ -1,4 +1,4 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG } from "@fileconcat/core";
 
@@ -63,12 +63,16 @@ let attempts: { path: string; language: string }[] = [];
 let onDocumentRead: ((path: string) => void) | null = null;
 /** Holds an image's reading until it resolves, so a test can look mid-pass. */
 let imageGate: ((path: string) => Promise<void>) | null = null;
-/** The same for a held scan's first pages. */
+/** Holds a requested page read while the batch changes. */
+let readerStarts = 0;
 let pageGate: ((path: string) => Promise<void>) | null = null;
 
 vi.mock("~/lib/ocr", () => ({
   SPEECH_FORMATS: new Set(["mp3", "iso-bmff", "matroska"]),
-  prepareReader: async () => 0,
+  prepareReader: async () => {
+    readerStarts++;
+    return 0;
+  },
   releaseReader: async () => {},
   readFailure: () => "other",
   MAX_SPEECH_BYTES: 1024 ** 3,
@@ -134,12 +138,6 @@ function scan(path: string): { file: File; path: string } {
   return { file: new File([path], path.split("/").pop() ?? path), path };
 }
 
-/** A scan heavy enough to be past the auto-read weight cap on its own. Its
- * bytes are not its path, which is fine: nothing is ever meant to read it. */
-function heavyScan(path: string): { file: File; path: string } {
-  return { file: new File([new Uint8Array(9 * 1024 * 1024)], path), path };
-}
-
 /** An image, with bytes the core classifier really does call binary — the stub
  * router says `binary`, but `validateFile` is the genuine article here. */
 function image(path: string): { file: File; path: string } {
@@ -152,6 +150,7 @@ const originalLanguages = Object.getOwnPropertyDescriptor(navigator, "languages"
 beforeEach(() => {
   imageGate = null;
   pageGate = null;
+  readerStarts = 0;
   READINGS.clear();
   GUESSES.clear();
   EXTRACTS.clear();
@@ -169,7 +168,7 @@ afterEach(() => {
 });
 
 describe("recognition over a drop", () => {
-  it("reads scans in the browser's language as the last stage of the drop", async () => {
+  it("offers a scan before loading the reader and uses the browser's language on request", async () => {
     Object.defineProperty(navigator, "languages", { value: ["tr-TR"], configurable: true });
     READINGS.set("a.pdf", { tur: "Merve Çakır" });
 
@@ -178,6 +177,19 @@ describe("recognition over a drop", () => {
       await result.current.ingestBatch([scan("a.pdf")]);
     });
 
+    expect(result.current.entries).toEqual([]);
+    expect(result.current.unreadDocuments.map((d) => d.path)).toEqual(["a.pdf"]);
+    expect(result.current.validations["a.pdf"].recognitionTried).toBeUndefined();
+    expect(readerStarts).toBe(0);
+    expect(TALLIES.get("ocr_scan_offered")?.get("pdf")?.n).toBe(1);
+    expect(TALLIES.has("ocr_scan_requested")).toBe(false);
+
+    await act(async () => {
+      await result.current.readUnreadDocuments();
+    });
+
+    expect(readerStarts).toBe(1);
+    expect(TALLIES.get("ocr_scan_requested")?.get("pdf")?.n).toBe(1);
     expect(attempts).toEqual([{ path: "a.pdf", language: "tur" }]);
     // Flagged, so the bundle can say the characters are a guess (ADR-0017).
     expect(result.current.entries).toEqual([
@@ -200,12 +212,73 @@ describe("recognition over a drop", () => {
       await result.current.ingestBatch([scan("a.pdf")]);
     });
 
+    await act(async () => {
+      await result.current.readUnreadDocuments();
+    });
+
     expect(result.current.validations["a.pdf"].recognitionTried).toBe(true);
     expect(result.current.unreadDocuments.map((d) => d.path)).toEqual(["a.pdf"]);
   });
 });
 
 describe("a document read in part", () => {
+  it("keeps unread scan pages available until recognition can finish the PDF", async () => {
+    EXTRACTS.set("scan.pdf", {
+      text: "",
+      notes: [{ kind: "pages-scanned", count: 2, pages: [1, 2] }],
+    });
+    PAGE_READS.set("scan.pdf", new Map([[1, "first page"]]));
+    const { result } = renderHook(() => useFileIngestion(DEFAULT_CONFIG));
+    await act(async () => {
+      await result.current.ingestBatch([scan("scan.pdf")]);
+    });
+
+    expect(readerStarts).toBe(0);
+    expect(result.current.unreadDocuments[0]?.pages).toEqual([1, 2]);
+
+    await act(async () => {
+      await result.current.readUnreadDocuments();
+    });
+
+    expect(result.current.entries[0]?.content).toBe("# Page 1\nfirst page\n\n# Page 2");
+    expect(result.current.validations["scan.pdf"].notes).toEqual([
+      { kind: "pages-scanned", pages: [2] },
+    ]);
+    expect(result.current.unreadDocuments[0]?.pages).toEqual([2]);
+    expect(TALLIES.get("ocr_recovered")).toBeUndefined();
+
+    await act(async () => {
+      await result.current.readUnreadDocuments();
+    });
+    expect(result.current.unreadDocuments[0]?.pages).toEqual([2]);
+
+    PAGE_READS.set(
+      "scan.pdf",
+      new Map([
+        [1, "do not replace"],
+        [2, "second page"],
+      ]),
+    );
+    await act(async () => {
+      await result.current.readSelected(["scan.pdf"], "en-US", "continue");
+    });
+    expect(result.current.entries[0]?.content).toContain("first page");
+    expect(result.current.entries[0]?.content).toContain("# Page 2\nsecond page");
+    expect(result.current.entries[0]?.content).not.toContain("do not replace");
+    expect(result.current.validations["scan.pdf"].notes).toBeUndefined();
+    expect(result.current.unreadDocuments).toHaveLength(0);
+    expect(TALLIES.get("ocr_recovered")?.get("pdf")?.n).toBe(1);
+
+    PAGE_READS.set("scan.pdf", new Map([[2, "second page, reread"]]));
+    await act(async () => {
+      await result.current.readSelected(["scan.pdf"], "de-DE");
+    });
+    expect(result.current.unreadDocuments[0]?.pages).toEqual([1]);
+    expect(result.current.validations["scan.pdf"].notes).toEqual([
+      { kind: "pages-scanned", pages: [1] },
+    ]);
+  });
+
   it("keeps naming the scanned pages recognition could not read, and what it cannot touch", async () => {
     EXTRACTS.set("p.pdf", {
       text: "# Page 1\nhello\n\n# Page 2\n\n# Page 3",
@@ -221,6 +294,15 @@ describe("a document read in part", () => {
       await result.current.ingestBatch([scan("p.pdf")]);
     });
 
+    expect(result.current.entries[0]?.content).toContain("hello");
+    expect(result.current.entries[0]?.recognised).toBeUndefined();
+    expect(result.current.unreadDocuments[0]?.pages).toEqual([2, 3]);
+    expect(readerStarts).toBe(0);
+
+    await act(async () => {
+      await result.current.readUnreadDocuments();
+    });
+
     expect(result.current.validations["p.pdf"].notes).toEqual([
       { kind: "pages-scanned", pages: [3] },
       { kind: "hidden-left-out", count: 1 },
@@ -228,205 +310,58 @@ describe("a document read in part", () => {
   });
 });
 
-describe("a drop too big to read unasked", () => {
-  it("hands back the bundle and offers the pass instead of starting it", async () => {
-    for (const path of ["a.pdf", "b.pdf", "c.pdf", "d.pdf"]) {
-      READINGS.set(path, { eng: `text of ${path}` });
-    }
+describe("scans alongside other files", () => {
+  it("returns readable text first and reads only the scans on request", async () => {
+    EXTRACTS.set("readable.pdf", { text: "# Page 1\nAlready readable" });
+    READINGS.set("scan.pdf", { eng: "Recovered text" });
+    READINGS.set("photo.png", { eng: "Image text" });
 
     const { result } = renderHook(() => useFileIngestion(DEFAULT_CONFIG));
     await act(async () => {
-      await result.current.ingestBatch(["a.pdf", "b.pdf", "c.pdf", "d.pdf"].map(scan));
+      await result.current.ingestBatch([scan("readable.pdf"), scan("scan.pdf"), image("photo.png")]);
     });
+    expect(result.current.entries.filter((entry) => entry.content).map((entry) => entry.path)).toEqual(["readable.pdf"]);
+    expect(result.current.unreadDocuments.map((document) => document.path)).toEqual(["scan.pdf", "photo.png"]);
+    expect(readerStarts).toBe(0);
+    expect(TALLIES.get("ocr_scan_offered")?.get("pdf")?.n).toBe(1);
+    expect(TALLIES.has("ocr_scan_requested")).toBe(false);
 
-    // Four documents is one past the cap, so nothing was opened and the drop is
-    // over. Before this the pass ran to the end whatever the size, and a bundle
-    // that already existed waited behind it.
-    expect(attempts).toEqual([]);
-    expect(result.current.isReading).toBe(false);
-    // Untried, not failed: the offer downstream is keyed off the per-document
-    // record, which is the only thing that still tells the two apart after an
-    // append.
-    expect(result.current.unreadDocuments).toHaveLength(4);
-    expect(result.current.validations["a.pdf"].recognitionTried).toBeUndefined();
-    expect(TALLIES.get("ocr_deferred")?.get("pdf")?.n).toBe(4);
-    // Not a dead end: "never tried" has to still be readable on request, and
-    // asking is not capped.
-    await act(async () => {
-      await result.current.readUnreadDocuments();
-    });
-    expect(attempts).toHaveLength(4);
-    expect(result.current.recoveredDocuments).toBe(4);
-  });
-
-  it("counts weight as well as documents, so one heavy scan defers too", async () => {
-    const { result } = renderHook(() => useFileIngestion(DEFAULT_CONFIG));
-    await act(async () => {
-      await result.current.ingestBatch([heavyScan("big.pdf")]);
-    });
-
-    // Well inside the count cap and well past the weight one. A couple of heavy
-    // scans take as long as a long list of light ones, so a count-only cap
-    // would let exactly the worst case through.
-    expect(attempts).toEqual([]);
-    expect(result.current.unreadDocuments.map((d) => d.path)).toEqual(["big.pdf"]);
-    expect(result.current.validations["big.pdf"].recognitionTried).toBeUndefined();
-  });
-});
-
-describe("the first pages of a held scan (Q112 O1)", () => {
-  const TEN = Array.from({ length: 10 }, (_, i) => i + 1);
-  // Four whole scans of ten pages: one past the count cap, so the pass is held.
-  const drop = () => {
-    for (const path of ["a.pdf", "b.pdf", "c.pdf", "d.pdf"]) {
-      EXTRACTS.set(path, { text: "", notes: [{ kind: "pages-scanned", count: 10, pages: TEN }] });
-    }
-    return ["a.pdf", "b.pdf", "c.pdf", "d.pdf"].map(scan);
-  };
-
-  it("reads them behind the result and offers the rest by page", async () => {
-    PAGE_READS.set("a.pdf", new Map(TEN.map((page) => [page, `a${page}`])));
-    PAGE_READS.set("b.pdf", new Map([[1, "b cover"]]));
-
-    const { result } = renderHook(() => useFileIngestion(DEFAULT_CONFIG));
-    await act(async () => {
-      await result.current.ingestBatch(drop());
-    });
-    await waitFor(() => expect(result.current.isReading).toBe(false));
-
-    // Six pages in all, three from each of the first two; the whole-document
-    // reader was never started.
-    expect(attempts).toEqual([]);
-    const a = result.current.entries.find((e) => e.path === "a.pdf")?.content ?? "";
-    expect(a.startsWith("# Page 1\na1\n\n# Page 2\na2\n\n# Page 3\na3\n\n# Page 4")).toBe(true);
-    expect(a).not.toContain("a4");
-    expect(result.current.validations["a.pdf"].included).toBe(true);
-    expect(result.current.validations["a.pdf"].notes).toEqual([
-      { kind: "pages-scanned", count: 7, pages: [4, 5, 6, 7, 8, 9, 10] },
-    ]);
-    expect(result.current.validations["b.pdf"].notes?.[0]).toMatchObject({ count: 9 });
-    // Still on offer, untried, with the rest named; the two the budget did not
-    // reach are exactly as the caps left them.
-    const unread = new Map(result.current.unreadDocuments.map((d) => [d.path, d]));
-    expect(unread.get("a.pdf")).toMatchObject({ previewed: true, pages: [4, 5, 6, 7, 8, 9, 10] });
-    expect(unread.get("c.pdf")?.previewed).toBeUndefined();
-    expect(unread.get("c.pdf")?.pages).toEqual(TEN);
-    expect(result.current.validations["a.pdf"].recognitionTried).toBeUndefined();
-    expect(TALLIES.get("ocr_previewed")?.get("pdf")?.n).toBe(2);
-    expect(TALLIES.get("ocr_recovered")).toBeUndefined();
-    expect(TALLIES.get("ocr_deferred")?.get("pdf")?.n).toBe(4);
-    // Every held document is accounted for: two read, two past the budget.
-    expect(TALLIES.get("ocr_preview_skipped")).toEqual(new Map([["budget", { n: 2, b: 10 }]]));
-    expect(AMOUNTS.get("ocr_preview_ms")).toBeGreaterThanOrEqual(0);
-    expect(AMOUNTS.has("ocr_ms")).toBe(false);
-  });
-
-  it("reads the rest into the same document when asked", async () => {
-    PAGE_READS.set("a.pdf", new Map(TEN.map((page) => [page, `a${page}`])));
-
-    const { result } = renderHook(() => useFileIngestion(DEFAULT_CONFIG));
-    await act(async () => {
-      await result.current.ingestBatch(drop());
-    });
-    await waitFor(() => expect(result.current.isReading).toBe(false));
     await act(async () => {
       await result.current.readUnreadDocuments();
     });
 
-    const a = result.current.entries.filter((e) => e.path === "a.pdf");
-    expect(a).toHaveLength(1);
-    expect(a[0].content).toContain("# Page 1\na1");
-    expect(a[0].content).toContain("# Page 10\na10");
-    expect(result.current.unreadDocuments.some((d) => d.path === "a.pdf")).toBe(false);
-    expect(result.current.validations["a.pdf"].notes ?? []).toEqual([]);
+    expect(attempts).toEqual([{ path: "scan.pdf", language: "eng" }]);
+    expect(result.current.entries.filter((entry) => entry.content).map((entry) => entry.path)).toEqual(["readable.pdf", "scan.pdf"]);
+    expect(result.current.unreadDocuments.map((document) => document.path)).toEqual(["photo.png"]);
   });
 
-  it("names what refused a scan it could not read, never its message", async () => {
-    // pdf.js rejects a file it cannot parse with a named exception; a and b are
-    // the two the preview budget reaches, c and d are left to the pass.
-    const refused = Object.assign(new Error("Invalid PDF structure. /home/someone/x.pdf"), {
-      name: "InvalidPDFException",
-    });
-    pageGate = async () => {
-      throw refused;
-    };
+  it("keeps the replacement when a new batch arrives during a scan", async () => {
+    EXTRACTS.set("scan.pdf", { text: "", notes: [{ kind: "pages-scanned", pages: [1] }] });
+    PAGE_READS.set("scan.pdf", new Map([[1, "Outdated scan"]]));
+    let finishPage!: () => void;
+    const pageRead = new Promise<void>((resolve) => { finishPage = resolve; });
+    pageGate = () => pageRead;
 
     const { result } = renderHook(() => useFileIngestion(DEFAULT_CONFIG));
     await act(async () => {
-      await result.current.ingestBatch(drop());
+      await result.current.ingestBatch([scan("scan.pdf")]);
     });
-    await waitFor(() => expect(result.current.isReading).toBe(false));
-    expect(TALLIES.get("ocr_failed_kind")).toEqual(new Map([["preview/invalidpdfexception", { n: 2, b: 10 }]]));
-
+    let pass!: Promise<number>;
     await act(async () => {
-      await result.current.readUnreadDocuments();
+      pass = result.current.readUnreadDocuments();
     });
-    expect(TALLIES.get("ocr_failed_kind")).toEqual(new Map([["read/invalidpdfexception", { n: 4, b: 20 }]]));
-  });
+    expect(result.current.isReading).toBe(true);
 
-  /** Holds every first-page read until `open()` is called. */
-  const gate = () => {
-    let open = () => {};
-    const shut = new Promise<void>((resolve) => (open = resolve));
-    pageGate = () => shut;
-    return () => act(async () => open());
-  };
-
-  it("shows the result before the first pages land, then adds each one", async () => {
-    PAGE_READS.set("a.pdf", new Map(TEN.map((page) => [page, `a${page}`])));
-    const open = gate();
-
-    const { result } = renderHook(() => useFileIngestion(DEFAULT_CONFIG));
+    EXTRACTS.set("scan.pdf", { text: "Replacement" });
     await act(async () => {
-      await result.current.ingestBatch(drop());
+      await result.current.ingestBatch([scan("scan.pdf")], { append: "drop" });
+      finishPage();
+      await pass;
     });
 
-    expect(result.current.entries.some((e) => e.path === "a.pdf")).toBe(false);
-    expect(result.current.isPreviewing).toBe(true);
-    expect(result.current.pendingReads).toContain("a.pdf");
-    expect(result.current.readProgress).toMatchObject({ done: 0, total: 2 });
-
-    await open();
-    await waitFor(() => expect(result.current.isReading).toBe(false));
-    expect(result.current.entries.find((e) => e.path === "a.pdf")?.content).toContain("a1");
-    expect(result.current.isPreviewing).toBe(false);
-    expect(result.current.pendingReads).toEqual([]);
-  });
-
-  it("writes nothing once Start over took the pass away", async () => {
-    PAGE_READS.set("a.pdf", new Map(TEN.map((page) => [page, `a${page}`])));
-    const open = gate();
-
-    const { result } = renderHook(() => useFileIngestion(DEFAULT_CONFIG));
-    await act(async () => {
-      await result.current.ingestBatch(drop());
-    });
-    act(() => result.current.reset());
-    await open();
-
-    expect(result.current.entries).toEqual([]);
-    expect(result.current.unreadDocuments).toEqual([]);
-    expect(result.current.stoppedReading).toBe(false);
     expect(result.current.isReading).toBe(false);
-    expect(AMOUNTS.has("ocr_preview_ms")).toBe(false);
-    expect(TALLIES.has("ocr_previewed")).toBe(false);
-  });
-
-  it("never puts a scan back after Keep only pruned it", async () => {
-    PAGE_READS.set("a.pdf", new Map(TEN.map((page) => [page, `a${page}`])));
-    const open = gate();
-
-    const { result } = renderHook(() => useFileIngestion(DEFAULT_CONFIG));
-    await act(async () => {
-      await result.current.ingestBatch(drop());
-    });
-    act(() => result.current.keepOnly(["c.pdf"]));
-    await open();
-
-    expect(result.current.entries.some((e) => e.path === "a.pdf")).toBe(false);
-    expect(result.current.validations["a.pdf"]).toBeUndefined();
-    expect(result.current.stoppedReading).toBe(false);
-    expect(result.current.isReading).toBe(false);
+    expect(result.current.entries).toEqual([{ path: "scan.pdf", content: "Replacement" }]);
+    expect(TALLIES.has("ocr_recovered")).toBe(false);
   });
 });
 
@@ -478,22 +413,6 @@ describe("images", () => {
     expect(result.current.scannedDocuments.map((d) => d.path)).toEqual(["shot.png"]);
     expect(result.current.unreadDocuments.map((d) => d.path)).toEqual(["shot.png"]);
     expect(result.current.validations["shot.png"].recognitionTried).toBeUndefined();
-  });
-
-  it("reads the document in a mixed drop and leaves the images alone", async () => {
-    READINGS.set("a.pdf", { eng: "Statement" });
-    READINGS.set("one.png", { eng: "ignored" });
-    READINGS.set("two.webp", { eng: "ignored" });
-
-    const { result } = renderHook(() => useFileIngestion(DEFAULT_CONFIG));
-    await act(async () => {
-      await result.current.ingestBatch([scan("a.pdf"), image("one.png"), image("two.webp")]);
-    });
-
-    // A document earned its pass by failing extraction first; the images did not.
-    expect(attempts).toEqual([{ path: "a.pdf", language: "eng" }]);
-    expect(result.current.entries.find((e) => e.path === "a.pdf")?.content).toBe("Statement");
-    expect(result.current.unreadDocuments.map((d) => d.path)).toEqual(["one.png", "two.webp"]);
   });
 
   it("puts a chosen image's reading into the bundle, marked as a guess", async () => {
@@ -643,20 +562,18 @@ describe("speech", () => {
       await result.current.ingestBatch([image("clip.mp4"), image("memo.mp3"), scan("a.pdf")]);
     });
 
-    // Never started for you, unlike the scan beside them.
-    expect(attempts).toEqual([{ path: "a.pdf", language: "eng" }]);
-    expect(result.current.unreadDocuments.map((d) => d.path)).toEqual(["clip.mp4", "memo.mp3"]);
+    expect(attempts).toEqual([]);
+    expect(result.current.unreadDocuments.map((d) => d.path)).toEqual(["clip.mp4", "memo.mp3", "a.pdf"]);
     expect(TALLIES.get("asr_offered")?.get("iso-bmff")?.n).toBe(1);
     expect(TALLIES.get("asr_offered")?.get("mp3")?.n).toBe(1);
 
-    // "Read the rest" stays a recognition pass: the speech model is a download
-    // only the dialog names before it is spent.
-    attempts = [];
+    // The scan offer leaves the speech model for a separate request.
     await act(async () => {
       await result.current.readUnreadDocuments();
     });
-    expect(attempts).toEqual([]);
+    expect(attempts).toEqual([{ path: "a.pdf", language: "eng" }]);
 
+    attempts = [];
     await act(async () => {
       await result.current.readSelected(["clip.mp4", "memo.mp3"], "tr");
     });
@@ -700,6 +617,10 @@ describe("a scoped re-read", () => {
     await act(async () => {
       await result.current.ingestBatch([scan("en.pdf"), scan("ar.pdf")]);
     });
+    await act(async () => {
+      await result.current.readUnreadDocuments();
+    });
+
     // First pass: English reads, Arabic does not.
     expect(result.current.entries.map((e) => e.path)).toEqual(["en.pdf"]);
     expect(result.current.unreadDocuments.map((d) => d.path)).toEqual(["ar.pdf"]);
@@ -735,6 +656,10 @@ describe("a scoped re-read", () => {
     await act(async () => {
       await result.current.ingestBatch([scan("tr.pdf")]);
     });
+    await act(async () => {
+      await result.current.readUnreadDocuments();
+    });
+
     expect(result.current.entries).toHaveLength(1);
 
     await act(async () => {
@@ -757,6 +682,10 @@ describe("a scoped re-read", () => {
       await result.current.ingestBatch([scan("a.pdf")]);
     });
 
+    await act(async () => {
+      await result.current.readUnreadDocuments();
+    });
+
     attempts = [];
     await act(async () => {
       await result.current.readSelected(["nowhere.pdf"], "de");
@@ -777,6 +706,10 @@ describe("stopping a pass", () => {
     await act(async () => {
       await result.current.ingestBatch([scan("a.pdf"), scan("b.pdf"), scan("c.pdf")]);
     });
+    await act(async () => {
+      await result.current.readUnreadDocuments();
+    });
+
     expect(result.current.entries).toHaveLength(3);
 
     // Re-read all three as German, stopping the moment the first one lands.

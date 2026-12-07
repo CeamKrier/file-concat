@@ -263,9 +263,12 @@ export async function concat(targetPath: string, options: ConcatOptions): Promis
     // content path, so a broken router degrades to the pre-router behaviour
     // instead of emptying the bundle. The first failure is reported once,
     // because a silent one makes an empty bundle look like an empty directory.
+    let fullBytes: Uint8Array | undefined;
+    const readBytes = () => (fullBytes ??= readAll(source));
     let route: Awaited<ReturnType<typeof routeBytes>> = { kind: "unknown" };
     try {
-      route = await routeBytes(readPrefix(source));
+      const prefix = readPrefix(source);
+      route = await routeBytes(prefix, source.size > prefix.length ? readBytes : undefined);
     } catch (err) {
       if (!routeFailureReported) {
         routeFailureReported = true;
@@ -278,7 +281,7 @@ export async function concat(targetPath: string, options: ConcatOptions): Promis
     // agree on which formats qualify and how the text is pulled.
     if (extract && route.kind === "extract") {
       try {
-        const bytes = readAll(source);
+        const bytes = readBytes();
         // A password-protected or rights-managed Office file, a DRM book: named
         // from its own bytes, before a reader fails on it or reads noise.
         if (isEncryptedContainer(bytes)) throw new Error("Password protected");
@@ -326,7 +329,7 @@ export async function concat(targetPath: string, options: ConcatOptions): Promis
       source.origin === "disk" &&
       canExpandArchive(route.archive)
     ) {
-      const bytes = readAll(source);
+      const bytes = readBytes();
       if (isEncryptedContainer(bytes)) {
         log.warn(`Skipped (password protected): ${file}`);
         skipped.parseFailed.push(file);
@@ -373,7 +376,7 @@ export async function concat(targetPath: string, options: ConcatOptions): Promis
           continue;
         }
       }
-      const bytes = readAll(source);
+      const bytes = readBytes();
       let decoded = classifyBytes(bytes);
       if (decoded.guessed === "fallback") {
         const guess = await encodingGuesser();

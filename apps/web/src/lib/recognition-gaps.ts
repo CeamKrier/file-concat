@@ -8,9 +8,8 @@ interface Tried {
 }
 
 /**
- * The files a recognition pass opened and got nothing from. The pass takes
- * their entry out of the set, so they have no file status and the bundle's
- * note (ADR-0008) would not name them: a model would not know they existed.
+ * Unread scans and files that recognition opened but could not read. Neither
+ * has a text entry, so include the path in the bundle's existing exclusions.
  * `listed` holds the paths that already have a status.
  */
 export function recognitionGaps(
@@ -21,7 +20,8 @@ export function recognitionGaps(
   const gaps: ExclusionInput[] = [];
   for (const { path } of unread) {
     const v = validations[path];
-    if (listed.has(path) || !v?.recognitionTried || v.included) continue;
+    if (listed.has(path) || !v || v.included) continue;
+    if (!v.recognitionTried && v.reason !== "No extractable text") continue;
     gaps.push({ path, reason: v.reason, included: false, classification: v.classification });
   }
   return gaps;
