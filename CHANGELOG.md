@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.17.1](https://github.com/CeamKrier/file-concat/compare/v2.17.0...v2.17.1) (2026-12-07)
+
+### Bug Fixes
+
+* **core:** read Office packages with late or Windows-style ZIP entries ([4e76f84](https://github.com/CeamKrier/file-concat/commit/4e76f84dbe4260fb9ab747119149610132e00093))
+* **web:** let people choose when to read scanned pages ([7234a7e](https://github.com/CeamKrier/file-concat/commit/7234a7ee8927be68bff67f56f4a359996214e461))
+* **web:** name the photos the PDF leaves out ([069eef8](https://github.com/CeamKrier/file-concat/commit/069eef8ef10447da107dc64471e4f5edcf2c487e))
+* **web:** preserve unread pages after partial PDF recognition ([92f0c28](https://github.com/CeamKrier/file-concat/commit/92f0c2830974cb80091c99b9e20eeaede2eea55c))
+
 ## [2.17.0](https://github.com/CeamKrier/file-concat/compare/v2.16.0...v2.17.0) (2026-11-25)
 
 ### Features
