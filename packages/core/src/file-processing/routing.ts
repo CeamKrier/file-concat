@@ -145,23 +145,35 @@ function loadDetector(): Promise<Detector> {
 }
 
 /**
- * Route a file from its leading bytes. Pass at least {@link ROUTER_SNIFF_BYTES};
- * that is enough for every container we recognize, including the zip family,
- * whose disambiguating entry (`[Content_Types].xml` for OOXML, `mimetype` for
- * OpenDocument and EPUB) is the first thing in the archive.
+ * Route a file from its leading bytes. A ZIP can have its identifying parts
+ * after a large first member. Pass a reader for the full file when the prefix
+ * is shorter than the file, so an inconclusive ZIP can be checked in full.
  */
-export async function routeBytes(prefix: Uint8Array): Promise<FileRoute> {
+export async function routeBytes(
+  prefix: Uint8Array,
+  readFullZip?: () => Uint8Array | Promise<Uint8Array>,
+): Promise<FileRoute> {
   // Cheap and synchronous, and it settles the most common binaries (images,
   // video) without loading the detector at all. See ADR-0007.
   const signature = matchesBinarySignature(prefix);
   if (signature) return { kind: "binary", format: signature };
 
   const fileTypeFromBuffer = await loadDetector();
-  const detected = await fileTypeFromBuffer(prefix);
+  const zip = prefix.length >= 4 && new DataView(prefix.buffer, prefix.byteOffset, 4).getUint32(0, true) === 0x04034b50;
+  let detected: Awaited<ReturnType<Detector>>;
+  try {
+    detected = await fileTypeFromBuffer(prefix);
+  } catch (error) {
+    // The next ZIP member can be larger than the prefix. Full detection
+    // applies the usual validation and still rejects malformed archives.
+    if (!zip || !readFullZip) throw error;
+    return routeBytes(await readFullZip());
+  }
 
   if (detected) {
     const ooxml = detected.ext === "zip" ? ooxmlFromEntryNames(prefix) : undefined;
     if (ooxml) return { kind: "extract", parserId: "office", format: ooxml };
+    if (zip && readFullZip && detected.ext === "zip") return routeBytes(await readFullZip());
 
     const parserId = DOCUMENT_PARSERS[detected.ext];
     if (parserId) return { kind: "extract", parserId, format: detected.ext };
@@ -194,9 +206,7 @@ export async function routeBytes(prefix: Uint8Array): Promise<FileRoute> {
  * `[Content_Types].xml` when that entry comes first and its main content type
  * ends in `+xml`; a binary workbook's does not, and some writers put the parts
  * before it. On the POI test files that sent 10 of 10 `.xlsb` and 6 `.xlsx` to
- * be unpacked as archives on their prefix (2026-10-05). The web's batch step
- * re-routes the whole file when an unpacked zip holds `[Content_Types].xml`,
- * which already rescued the `.xlsx`; a `.xlsb` stayed a zip even then.
+ * be unpacked as archives on their prefix (2026-10-05).
  *
  * The rule is `file-type`'s own fallback (`getOpenXmlFileTypeFromDirectoryNames`:
  * `word/`, then `ppt/`, then `xl/`), applied to the local headers in the bytes
@@ -223,8 +233,8 @@ function ooxmlFromEntryNames(prefix: Uint8Array): string | undefined {
   return undefined;
 }
 
-/** {@link routeBytes} over a `File`, reading only the prefix it needs. */
+/** {@link routeBytes} over a `File`, starting with its prefix. */
 export async function routeFile(file: File): Promise<FileRoute> {
   const prefix = new Uint8Array(await file.slice(0, ROUTER_SNIFF_BYTES).arrayBuffer());
-  return routeBytes(prefix);
+  return routeBytes(prefix, file.size > prefix.length ? async () => new Uint8Array(await file.arrayBuffer()) : undefined);
 }

@@ -219,11 +219,13 @@ function unicodePath(extra: Uint8Array, name: Uint8Array): string | undefined {
  * Russian) still comes out as CP437 symbols; a locale-guessed code page if the
  * counters show such zips.
  */
-/**
- * The central directory's records: each entry's general purpose flags (APPNOTE
- * 4.4.4), raw name and extra field. Empty when there is no end record to find.
- */
-export function* zipDirectory(bytes: Uint8Array): Generator<{ flags: number; name: Uint8Array; extra: Uint8Array }> {
+/** The raw central directory records. Empty when there is no end record to find. */
+export function* zipDirectory(bytes: Uint8Array): Generator<{
+  flags: number;
+  name: Uint8Array;
+  extra: Uint8Array;
+  localOffset: number;
+}> {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let end = bytes.length - 22;
   const floor = Math.max(0, end - 0xffff);
@@ -244,7 +246,12 @@ export function* zipDirectory(bytes: Uint8Array): Generator<{ flags: number; nam
     const nameEnd = at + 46 + view.getUint16(at + 28, true);
     const extraEnd = nameEnd + view.getUint16(at + 30, true);
     if (extraEnd > bytes.length) return;
-    yield { flags: view.getUint16(at + 8, true), name: bytes.subarray(at + 46, nameEnd), extra: bytes.subarray(nameEnd, extraEnd) };
+    yield {
+      flags: view.getUint16(at + 8, true),
+      name: bytes.subarray(at + 46, nameEnd),
+      extra: bytes.subarray(nameEnd, extraEnd),
+      localOffset: view.getUint32(at + 42, true),
+    };
     at = extraEnd + view.getUint16(at + 32, true);
   }
 }

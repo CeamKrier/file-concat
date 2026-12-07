@@ -62,11 +62,17 @@ export async function prepareBatch(
     // took the whole drop down and the screen said "nothing text-like to
     // combine" about files it never opened. Route it as unknown instead and
     // let the ingest loop's own per-file handling record it as unreadable.
+    let fullRead: Promise<Uint8Array> | undefined;
+    const readAll = () => (fullRead ??= item.file.arrayBuffer().then((buffer) => new Uint8Array(buffer)));
     const { route, sniffed, controlShare } = await item.file
       .slice(0, ROUTER_SNIFF_BYTES)
       .arrayBuffer()
       .then((buffer) =>
-        sniff(new Uint8Array(buffer), async () => new Uint8Array(await item.file.slice(0, CONFIRM_BYTES).arrayBuffer())),
+        sniff(
+          new Uint8Array(buffer),
+          async () => new Uint8Array(await item.file.slice(0, CONFIRM_BYTES).arrayBuffer()),
+          item.file.size > buffer.byteLength ? readAll : undefined,
+        ),
       )
       .catch(() => ({ route: { kind: "unknown" } as const, sniffed: undefined, controlShare: undefined }));
     if (route.kind !== "expand") {
@@ -75,7 +81,7 @@ export async function prepareBatch(
     }
 
     try {
-      const bytes = new Uint8Array(await item.file.arrayBuffer());
+      const bytes = await readAll();
       // A locked zip unpacks to ciphertext, or to nothing, so it stays whole
       // and says it is locked.
       if (isEncryptedContainer(bytes)) {
@@ -91,22 +97,6 @@ export async function prepareBatch(
         files.push({ item, path, route });
         continue;
       }
-      // An Office package whose content-types part sits past the sniff window
-      // (a LibreOffice-shaped .docx with its thumbnail first, say) routes as a
-      // plain zip on its prefix, and unpacking it would put forty XML parts in
-      // the tree in place of one document. The part is the tell; the whole
-      // file settles it, and a zip someone made of a folder never carries it.
-      // ODF and EPUB carry a root `mimetype` part, which their specs put first
-      // but real writers do not always. Entries come back rooted at a folder
-      // named after the archive.
-      if (entries.some((entry) => /^(?:[^/]+\/)?(?:\[Content_Types\]\.xml|mimetype)$/.test(entry.path))) {
-        const whole = await routeBytes(bytes);
-        if (whole.kind !== "expand") {
-          files.push({ item, path, route: whole });
-          continue;
-        }
-      }
-
       expandedCount++;
       const unpacked = entries.map((entry) => ({
         file: new File([entry.bytes], entry.path.split("/").pop() || entry.path),
@@ -123,7 +113,11 @@ export async function prepareBatch(
           path: entryItem.path,
           // Routed from the bytes we already hold rather than re-reading the
           // synthetic File we just built.
-          ...(await sniff(entryBytes.subarray(0, ROUTER_SNIFF_BYTES), async () => entryBytes.subarray(0, CONFIRM_BYTES))),
+          ...(await sniff(
+            entryBytes.subarray(0, ROUTER_SNIFF_BYTES),
+            async () => entryBytes.subarray(0, CONFIRM_BYTES),
+            entryBytes.length > ROUTER_SNIFF_BYTES ? () => entryBytes : undefined,
+          )),
         });
       }
     } catch {
@@ -191,8 +185,9 @@ const CONFIRM_BYTES = ROUTER_SNIFF_BYTES + 65536;
 async function sniff(
   prefix: Uint8Array,
   wider: () => Promise<Uint8Array>,
+  readFullZip?: () => Uint8Array | Promise<Uint8Array>,
 ): Promise<{ route: FileRoute; sniffed?: TextClassification; controlShare?: number }> {
-  const route = await routeBytes(prefix);
+  const route = await routeBytes(prefix, readFullZip);
   if (route.kind === "binary") return { route, sniffed: "binary" };
   if (route.kind !== "unknown") return { route };
   const first = classifyBytes(prefix);

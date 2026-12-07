@@ -75,6 +75,19 @@ describe("withDeletedMarksJoined", () => {
 });
 
 describe("extractOfficeDocument and hidden text", () => {
+  it("reads a Word package whose entries use Windows separators", async () => {
+    const docx = docxWithBody(`<w:p>${run("Body text")}${run("Hidden note", "<w:vanish/>")}</w:p>`);
+    const entries = Object.entries(unzipSync(docx));
+    const windowsDocx = zipSync(Object.fromEntries(entries.map(([name, part]) => [name.replace(/\//g, "\\"), part])));
+
+    const original = windowsDocx.slice();
+    const result = await extractOfficeDocument(windowsDocx, { format: "docx" });
+    expect(result).toEqual(await extractOfficeDocument(docx, { format: "docx" }));
+    expect(result.text).toContain("Body text");
+    expect(result.notes).toEqual([{ kind: "hidden-left-out", count: 1 }]);
+    expect(windowsDocx).toEqual(original);
+  });
+
   it("leaves a docx's hidden run out and says how many it left", async () => {
     const docx = docxWithBody(`<w:p>${run("Quarterly plan. ")}${run("SECRET NOTE", "<w:vanish/>")}</w:p>`);
     const { text, notes } = await extractOfficeDocument(docx);

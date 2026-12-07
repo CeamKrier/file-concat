@@ -6,6 +6,7 @@ import { deckLabels, odfPageFurniture, odsHidden, odsSheetFurniture, odsValidati
 import { withAuxiliaryMarked, withoutEmptyParts, withoutHiddenText } from "./office-hidden";
 import { wordListLabels } from "./office-lists";
 import { linkWorthWriting } from "./office-links";
+import { withWordZipPaths } from "./office-zip";
 import { noteLayersOff } from "./pdf-layers";
 import { pdfTitle, rtfTitle } from "./title";
 import type { ExtractionNote, ExtractionNoteKind, ExtractionResult } from "./types";
@@ -1471,6 +1472,8 @@ export async function extractOfficeDocument(
   options: OfficeParserOptions = {},
 ): Promise<ExtractionResult> {
   const { parseOffice } = await import("officeparser");
+  const format = options.format && (LIBRARY_FILE_TYPE[options.format] ?? options.format);
+  if (!format || format === "docx") bytes = withWordZipPaths(bytes);
   const { bytes: readable, hidden: hiddenRuns, slides: hiddenSlides } = withoutHiddenText(withoutEmptyParts(bytes));
   const ast = await parseOffice(withChartTables(withAuxiliaryMarked(readable)).bytes, toLibraryConfig(options));
   // Recognised image text reaches us as `[Image: …]` placeholders in the
