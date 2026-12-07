@@ -48,8 +48,8 @@ const COLLECTED = [
     body: "If you paste a GitHub, GitLab, Bitbucket or Gist link, or the address of a page, your browser fetches it directly from that host. That request goes to them, not to us.",
   },
   {
-    title: "Reading a scanned page, when you drop one.",
-    body: "A scanned PDF or Word file holds a picture of a page, not text, so there is nothing in the file to read. When you drop one, your browser downloads a text-recognition engine and one language file from jsDelivr, a public code CDN, and starts reading. Past three documents or 8 MB, it asks first. What jsDelivr learns is what any file request tells a server: your IP address, and which file was asked for. Your document is not part of it. Recognition runs in your browser, on bytes already on your device, and the result goes nowhere but your screen. It happens only for pages that hold no text of their own, so a drop with no scan in it downloads nothing. You can stop a reading while it runs.",
+    title: "Reading a scanned page, when you ask.",
+    body: "When you choose to read scanned pages, your browser can download a text-recognition engine and a language file from jsDelivr, a public code CDN. jsDelivr receives your IP address and the name of the requested resource. Your browser reads the document on your device, and you can stop while it runs.",
   },
   {
     title: "Transcribing a recording, when you ask.",
@@ -243,8 +243,8 @@ export function PrivacyPage() {
           <p className="text-ink-secondary mt-4 text-[15px] leading-relaxed">
             Open your browser's network panel and drop a folder. Your documents are never
             uploaded. The requests you will see are the analytics beacon, the model price list for the
-            cost estimate, the link fetch if you imported one, the recognition download if a scanned
-            page was in the drop, the speech model if you transcribed a recording, and your feedback
+            cost estimate, the link fetch if you imported one, the recognition download if you ask
+            to read scanned pages, the speech model if you transcribed a recording, and your feedback
             note if you send one. Never your files. Any content blocker stops the analytics, and FileConcat is open source, so you
             can read exactly what it does.
           </p>
