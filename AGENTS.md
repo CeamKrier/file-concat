@@ -17,7 +17,7 @@ Use [CONTEXT.md](CONTEXT.md) for domain terms and [PRODUCT.md](PRODUCT.md) for p
 4. **Work in reviewable steps.** Keep one active outcome with a scope, dependencies and acceptance check. Test the riskiest assumption early. Share the first useful result while feedback can still change the direction. When delegation is authorized, give each worker a bounded question, separate write scope and evidence to return. The main session owns decisions, sequencing and synthesis.
 5. **Verify the user outcome.** Exercise the affected path. For example, check the actual exported bundle against the selection and warnings. Trace shared changes through the affected web, CLI or Clipper consumers. Report evidence, remaining assumptions and user impact. Mark missing evidence as unverified and name the missing check.
 
-For UI design, use the Impeccable skill (fallback [local guide](.claude/skills/impeccable/SKILL.md)), read [DESIGN.md](DESIGN.md) and map existing components and states before proposing new ones. Show how open alternatives change the interaction. For implementation, check the real flow at narrow and wide widths, in both themes, with keyboard navigation and relevant failure states. A design hook cannot verify the interaction.
+For web and Clipper UI work, follow [fileconcat-ui](.agents/skills/fileconcat-ui/SKILL.md). It connects the design guides and Impeccable to browser checks and review evidence.
 
 ## Continuity and workflow feedback
 

@@ -31,6 +31,7 @@ dist-ssr
 # impeccable design-tool cache (regenerated locally)
 **/.impeccable/hook.cache.json
 .impeccable/live/
+/.impeccable/design.json
 
 # Credentials. The repo is public, so these are ignored before they exist —
 # `.dev.vars` is where wrangler expects local secrets and it is one `touch`

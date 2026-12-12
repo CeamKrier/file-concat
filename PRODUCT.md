@@ -1,8 +1,10 @@
 # Product
 
-## Register
+<!-- impeccable:product-schema 1 -->
 
-brand
+## Platform
+
+web
 
 ## Users
 
@@ -14,9 +16,29 @@ The job to be done: turn N local files into one well-formatted, token-counted bl
 
 ## Product Purpose
 
-FileConcat is a privacy-first file concatenator for LLM workflows. The web app at fileconcat.com is a fully client-side tool — drop files or a folder, filter what gets included, see the token cost for every major model, copy or download the result. The `fileconcat` npm CLI is the same engine for repeat use from the terminal, sharing logic through `@fileconcat/core`.
+FileConcat is a privacy-first file concatenator for LLM workflows. The web app at fileconcat.com is a fully client-side tool — drop files or a folder, filter what gets included, see the token cost for every major model, copy or download the result. The npm package `@fileconcat/cli` provides the `file-concat` command for repeat use from the terminal and shares logic through `@fileconcat/core`.
 
 Success looks like a returning visitor who never thinks about the tool: they land, drop, copy, and leave. No sign-up, no upload progress bar, no marketing detour. The brand exists to make that workflow obvious and trustworthy on first contact.
+
+## Positioning
+
+FileConcat prepares mixed input for an assistant in a browser tab, with no installation or account. It combines local folders, archives, and supported documents into one bundle. Before taking it to an assistant, the user can review the files included, see known reading gaps, and check the estimated token cost. File processing runs on the user's device.
+
+## Operating Context
+
+- The browser is the main surface. A Run can begin with a file, folder, or archive drop, a public repository or page link, or Markdown sent from the [FileConcat Clipper](apps/extension/README.md). After checking the result, the user can choose which files to include and take the bundle to an assistant they choose.
+- The [CLI](packages/cli/README.md) serves repeatable local-folder workflows and scripts. It reads fewer formats than the browser and has its own release cadence.
+
+## Capabilities and Constraints
+
+- A bundle holds the text read from supported files, with a source path for each file. The browser shows known reading gaps. Requested text recognition can recover text from pixels and labels it as recognised. See [CONTEXT.md](CONTEXT.md) for the distinctions between extraction, recognition, and file exclusion.
+- The browser offers XML, Markdown, and plain-text output. Model cost estimates describe sending the bundle as input. They depend on the model and input size.
+- The browser's [send check](apps/web/src/content/docs/send-check.mdx) removes recognised keys by default and offers masking for some other detected values. The user can inspect the checks and decide what to share. Treat detection as limited to the documented rules.
+
+## Evidence on Hand
+
+- The [quick start](apps/web/src/content/docs/quick-start.mdx) and [format guide](apps/web/src/content/docs/formats.mdx) document the shipped workflow and reader coverage.
+- The public [benchmarks](https://fileconcat.com/benchmarks) publish measured comparisons and their methods. Tie each comparison to its tested version, inputs, and metric.
 
 ## Brand Personality
 
@@ -65,8 +87,8 @@ Slop words, also cut on sight. These are the words and phrases that studies foun
 **Privacy, the ladder.** Strongest true claim first, nothing above it:
 
 1. "Your files are not uploaded to us. The whole thing runs in your browser."
-2. "Anonymous usage analytics run, and the privacy page says what they see."
-3. After the paste, nothing: "What you then paste into an assistant is your own choice, but preparing the file uploads nothing."
+2. "Usage analytics run. The privacy page explains what they can see." It distinguishes first-party counts from Clarity recordings, which may show file names, folder structure, and short text samples during recognition or transcription. Clarity masks the combined output preview.
+3. "You decide what to paste into your assistant." Scope privacy claims to FileConcat's preparation step and use [the privacy page](https://fileconcat.com/privacy) for disclosures.
 
 Never: "nothing leaves your device", "no telemetry", "privately" attached to the assistant, "Suitable for ..." badges, or anything about whether a vendor trains on what is pasted.
 
@@ -98,4 +120,4 @@ If the page could be mistaken for any of the above on a glance, it's the wrong p
 - **Visible focus states** on every interactive element; never `outline: none` without a replacement.
 - **`prefers-reduced-motion: reduce`** honored on every animation — entrance reveals, hover transitions, modal open/close — with a crossfade or instant alternative.
 - **Color is never the only signal.** Status (success, error, warning) carries an icon or text label in addition to color, for color-vision differences.
-- **Tested in both themes.** Light and dark must pass the same contrast bar; dark mode is not exempt from the AA floor.
+- **Contrast in every shipped theme.** Check the web app in its dark theme and verify Clipper separately against its own palette.

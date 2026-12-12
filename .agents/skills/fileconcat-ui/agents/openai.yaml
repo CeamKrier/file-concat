@@ -1,0 +1,3 @@
+interface:
+  display_name: "FileConcat UI"
+  short_description: "Design and verify a FileConcat user flow"
