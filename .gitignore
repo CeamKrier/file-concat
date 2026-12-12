@@ -63,9 +63,26 @@ google-search-console-api.json
 # /docs/ private only works if nothing else repeats what it says. History still
 # holds the old entries; this stops the next one.
 /.claude/napkin.md
+/.Codex/napkin.md
+/.codex/napkin.md
 
 /.claude/skills/content/
+/.agents/skills/pulse
+/.agents/skills/opportunity
+/.agents/skills/content
 
+# Local advisors, machine configuration and private handoffs.
+/.synth/
+/.claude/skills/synth-*
+/.agents/skills/synth-*
+/.claude/settings.local.json
+/.claude/METRICS_PLAN.md
+/.claude/NEXT_STEPS.md
+/.codex/config.toml
+/.aws/
+**/.impeccable/config.local.json
+**/.impeccable/hook.pending.json
+**/.playwright-mcp/
 
 # Redesign working files — kept locally, not published to the remote.
 /redesign/
