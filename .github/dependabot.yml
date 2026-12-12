@@ -5,7 +5,7 @@
 # Left out on purpose:
 # - Readers (`READERS` in scripts/supply-watch.mjs, plus SheetJS, fflate,
 #   file-type, foliate-js and the tokenizer). A reader upgrade needs the
-#   real-corpus run (.claude/CLAUDE.md, "Reader upgrades need the real corpus"),
+#   real-corpus run (AGENTS.md, "Reader upgrades need the real corpus"),
 #   which no PR bot does; supply-watch reports their releases instead.
 # - Benchmark rivals and candidate readers in packages/cli: their version is
 #   what /benchmarks and the measurement notes name.

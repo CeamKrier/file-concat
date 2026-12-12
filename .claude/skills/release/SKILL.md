@@ -120,8 +120,8 @@ Give the owner the PR URL and say what merging it does (deploy, plus the Release
 
 ## 4. Wait for the merge, then confirm
 
-Poll until the PR is merged or closed. Use a Monitor until-loop on
-`gh pr view <n> --json state --jq .state` every 60 s, or wait for the owner to say it is merged.
+Poll `gh pr view <n> --json state --jq .state` every 60 seconds until the PR is merged or
+closed, or resume the check when the owner says it is merged.
 If it was closed without a merge, stop and report.
 
 After the merge:

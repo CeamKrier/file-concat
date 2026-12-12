@@ -38,13 +38,14 @@ PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF and EPUB are extracted to plain text b
 
 ## Workspace layout
 
-pnpm workspace + Nx (`pnpm-workspace.yaml`, `nx.json`). Three members:
+pnpm workspace + Nx (`pnpm-workspace.yaml`, `nx.json`).
 
-| Path            | Name                | Role                                                              |
-| --------------- | ------------------- | ----------------------------------------------------------------- |
-| `apps/web`      | `@fileconcat/web`   | TanStack Start app deployed to Cloudflare Workers                 |
-| `packages/cli`  | `@fileconcat/cli`   | Commander CLI, published to npm, built with tsup                  |
-| `packages/core` | `@fileconcat/core`  | Shared engine: file processing, path utils, source adapters, models |
+| Path             | Name                    | Role                                                                |
+| ---------------- | ----------------------- | ------------------------------------------------------------------- |
+| `apps/web`       | `@fileconcat/web`       | TanStack Start app deployed to Cloudflare Workers                   |
+| `apps/extension` | `@fileconcat/extension` | Browser extension that clips content into the web app               |
+| `packages/cli`   | `@fileconcat/cli`       | Commander CLI, published to npm, built with tsup                    |
+| `packages/core`  | `@fileconcat/core`      | Shared engine: file processing, path utils, source adapters, models |
 
 `@fileconcat/core` is consumed via `workspace:*` and linked at source so neither the web app nor the CLI needs a build step to pick it up in dev.
 
@@ -71,6 +72,8 @@ The CLI runs from source via `tsx`:
 ```bash
 cd packages/cli && pnpm dev -- ./your-folder
 ```
+
+Codex uses the repository's [AGENTS.md](AGENTS.md) and the package-specific guides linked there.
 
 ## Docs
 
