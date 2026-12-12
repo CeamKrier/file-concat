@@ -80,6 +80,7 @@ google-search-console-api.json
 /.claude/METRICS_PLAN.md
 /.claude/NEXT_STEPS.md
 /.codex/config.toml
+/.codex/hooks.json
 /.aws/
 **/.impeccable/config.local.json
 **/.impeccable/hook.pending.json
